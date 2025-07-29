@@ -34,6 +34,7 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 import newton.geometry.kernels
+# import newton.geometry.utils
 import newton.sim.articulation
 import newton.solvers.euler.kernels
 import newton.solvers.vbd.solver_vbd
@@ -42,14 +43,113 @@ from newton.sim import Model, ModelBuilder, State, eval_fk
 from newton.solvers import FeatherstoneSolver, VBDSolver
 from newton.solvers.featherstone.kernels import transform_twist
 
+import trimesh
+import open3d as o3d
+
+import torch
+class ActionPrimitives:
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # arbitrary for now
+        self.init_picker_q = torch.tensor([0.0, 30.0 - 10.0, 45.0], dtype=torch.float32) #its actually necessary to include a default positon that it ends too. Not super necessary but follows the same thing done in cloth_funnel video demos
+        
+        self.lift_height = 24.0 - 10.0  # cm, height to lift the cloth during pick and place
+        # hmm could take some experimenting but not a big deal
+
+        # timesteps for each stage of pick and place primitive
+        self.pick_and_place_steps = [
+            80,  # prepick (like posiiton above)
+            100,   # pick
+            80,   # pick
+            100,   # prepick
+            # 75,  # pre-preplace
+            150,  #  place/preplace
+            # 15,   #preplace
+            15,   # place/preplace
+            # 20,   # preplace
+            50,   # init
+        ]
+    
+    def pick_and_place_primitive(self, p1, p2, prepick_lift_height):
+        pick_pos = torch.tensor(p1, dtype=torch.float32) 
+        place_pos = torch.tensor(p2, dtype=torch.float32)  
+
+        acts_primitives = pick_and_place_primitive(
+            pick_pos,
+            place_pos,
+            self.init_picker_q,
+            prepick_lift_height,
+        )
+
+        stage_steps = self.pick_and_place_steps
+
+        assert len(acts_primitives) == len(stage_steps)
+
+        return acts_primitives, stage_steps
+    
+@torch.jit.script
+def pick_and_place_primitive(
+    pick_pos,
+    place_pos,
+    init_pos,
+    prepick_lift_height: float
+):
+    #first lets not do batch or num of pick/place yet
+    # B = pick_pos.shape[0] #batch size is just 1 
+    # N = pick_pos.shape[1] #num of pick/place is still just 1 for us
+    device = pick_pos.device
+
+    # binary whether to open or close the gripper
+    acts_attach_unpick = torch.tensor([-1.0])
+    acts_attach_pick = torch.tensor([1.0])
+
+    #torch.jit.script
+    lift_tensor = torch.tensor([prepick_lift_height], dtype=torch.float32)
+
+    prepick_pos = torch.tensor([
+        float(pick_pos[0].item()),
+        prepick_lift_height,
+        float(pick_pos[2].item()),
+    ])
+    
+    preplace_pos = torch.tensor([
+        float(place_pos[0].item()),
+        prepick_lift_height/5,
+        float(place_pos[2].item()),
+    ])
+
+    # Create action sequence (each action is (4, ): [x, y, z, gripper])
+
+    #original movement is prepick -> pick -> prepick -> preplace -> place -> preplace
+    #its better to duplicate steps to allow time for grippper to open/close
+    # last step allows cloth to settle
+    acts_pick_and_place = [
+        torch.cat((prepick_pos, acts_attach_unpick), dim=-1), #prepick, gripper open
+        torch.cat([pick_pos, acts_attach_unpick], dim=0), #pick gripper open
+        torch.cat([pick_pos, acts_attach_pick], dim=0), #pick gripper close
+        torch.cat([prepick_pos, acts_attach_pick], dim=0), #prepick gripper close
+        # torch.cat([preplace_pos, acts_attach_pick], dim=0), #preplacee gripper close
+        torch.cat([preplace_pos, acts_attach_pick], dim=0), #place/preplace  gripper close
+        torch.cat([preplace_pos, acts_attach_unpick], dim=0), #place/preplace gripper open
+        # torch.cat([preplace_pos, acts_attach_unpick], dim=0), #preplace grippper open
+        torch.cat([init_pos, acts_attach_unpick], dim=0), #init pos gripper open
+    ]
+    return acts_pick_and_place
+
+    #         [3, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
+    #         [2, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [2, 0.26, 0.16, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [2, 0.12, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [3, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [1, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
+    """Check if two vec3 are close to each other within a tolerance"""
     return (
         wp.abs(a[0] - b[0]) <= (atol + rtol * wp.abs(b[0]))
         and wp.abs(a[1] - b[1]) <= (atol + rtol * wp.abs(b[1]))
         and wp.abs(a[2] - b[2]) <= (atol + rtol * wp.abs(b[2]))
     )
-
 
 def vec_rotation(x: float, y: float, z: float) -> wp.transform:
     """Convert plane coordinates given by the plane normal and its offset along the normal to a transform."""
@@ -70,6 +170,19 @@ def vec_rotation(x: float, y: float, z: float) -> wp.transform:
         return wp.quat_from_axis_angle(axis, angle)
 
 
+def combined_rotation():
+
+    downward_quat = vec_rotation(0.0, -1.0, 0.0)
+    
+    # Second: 90° clockwise around Y-axis
+    y_rotation_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -math.pi/4)  # negative for clockwise
+    
+    # Combine: apply downward first, then Y rotation
+    combined_quat = y_rotation_quat * downward_quat
+    
+    return combined_quat
+
+
 @wp.kernel
 def compute_ee_delta(
     body_q: wp.array(dtype=wp.transform),
@@ -80,14 +193,19 @@ def compute_ee_delta(
     # outputs
     ee_delta: wp.array(dtype=wp.spatial_vector),
 ):
+    """Warp Kernel to compute the pose difference between the end effector and a target pose to store in 6-dim warp float"""
+
     env_id = wp.tid()
     tf = body_q[bodies_per_env * env_id + body_id] * offset
+
     pos = wp.transform_get_translation(tf)
     pos_des = wp.transform_get_translation(target)
+
     pos_diff = pos_des - pos
     rot = wp.transform_get_rotation(tf)
     rot_des = wp.transform_get_rotation(target)
     ang_diff = rot_des * wp.quat_inverse(rot)
+
     # compute pose difference between end effector and target
     ee_delta[env_id] = wp.spatial_vector(ang_diff[0], ang_diff[1], ang_diff[2], pos_diff[0], pos_diff[1], pos_diff[2])
 
@@ -101,8 +219,10 @@ def compute_body_jacobian(
     velocity: bool = True,
     include_rotation: bool = False,
 ):
+    """"""
+
     if isinstance(body_id, str):
-        body_id = model.body_name.get(body_id)
+        body_id = model.body_name.get(body_id) # if we inputted body name, convert ot body_id from model
     if offset is None:
         offset = wp.transform_identity()
 
@@ -114,7 +234,10 @@ def compute_body_jacobian(
         @wp.kernel
         def compute_body_out(body_qd: wp.array(dtype=wp.spatial_vector), body_out: wp.array(dtype=float)):
             # TODO verify transform twist
-            mv = transform_twist(offset, body_qd[body_id])
+            """"""
+
+            mv = transform_twist(offset, body_qd[body_id]) #transform body_qd velocity (twist) from one coordinate frame to another using wp.transform
+
             if wp.static(include_rotation):
                 for i in range(6):
                     body_out[i] = mv[i]
@@ -123,7 +246,7 @@ def compute_body_jacobian(
                     body_out[i] = mv[3 + i]
 
         in_dim = model.joint_dof_count
-        out_dim = 6 if include_rotation else 3
+        out_dim = 6 if include_rotation else 3 #not sure why 6
     else:
 
         @wp.kernel
@@ -139,16 +262,19 @@ def compute_body_jacobian(
         in_dim = model.joint_coord_count
         out_dim = 7 if include_rotation else 3
 
+
     out_state = model.state(requires_grad=True)
     body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
     tape = wp.Tape()
+
     with tape:
-        eval_fk(
+        eval_fk( #runs forward kinematics updating with joint_q and joint_qd
             model,
             joint_q,
             joint_qd,
             out_state,
         )
+
         wp.launch(compute_body_out, 1, inputs=[out_state.body_qd if velocity else out_state.body_q], outputs=[body_out])
 
     def onehot(i):
@@ -156,7 +282,9 @@ def compute_body_jacobian(
         x[i] = 1.0
         return wp.array(x)
 
+    #jacobian of end effector velocity qd (out_dim) with respect to all joint velocities qd (in_dim)
     J = np.empty((out_dim, in_dim), dtype=wp.float32)
+
     for i in range(out_dim):
         tape.backward(grads={body_out: onehot(i)})
         J[i] = joint_qd.grad.numpy() if velocity else joint_q.grad.numpy()
@@ -171,6 +299,8 @@ class Example:
         num_frames: int | None = None,
     ):
         self.stage_path = stage_path
+
+        self.action_primitive_maker = ActionPrimitives()
 
         # self.device = wp.get_device()
         self.cuda_graph = None
@@ -187,9 +317,11 @@ class Example:
         self.sim_dt = self.frame_dt / self.num_substeps
         self.up_axis = "Y"
 
+        self.cur_frame = 0
+
         #   contact
         #       body-cloth contact
-        self.cloth_particle_radius = 0.8
+        self.cloth_particle_radius = 1.5 # 0.8
         self.cloth_body_contact_margin = 1.0
         #       self-contact
         self.self_contact_radius = 0.2
@@ -200,9 +332,9 @@ class Example:
 
         self.robot_friction = 1.0
         self.table_friction = 0.5
-        self.self_contact_friction = 0.25
+        self.self_contact_friction = 0.25 
 
-        #   elasticity
+        #   elasticity 
         self.tri_ke = 1e3
         self.tri_ka = 1e3
         self.tri_kd = 1.5e-6
@@ -212,10 +344,16 @@ class Example:
 
         self.gravity = -1000.0  # cm/s^2
 
-        self.builder = ModelBuilder(up_axis=self.up_axis, gravity=self.gravity)
+        # parameters for the table 
+        self.transform_down = -10.0
+        self.table_width = 80
+        self.table_length = 100 
+        self.table_height = 20
+
+        self.builder = ModelBuilder(up_axis=self.up_axis, gravity=self.gravity)  #we only have one modelbuilder
         self.soft_contact_max = 1000000
 
-        if self.add_robot:
+        if self.add_robot:  # i guess its easier to just separate logic
             articulation_builder = ModelBuilder(up_axis=self.up_axis, gravity=self.gravity)
             self.create_articulation(articulation_builder)
 
@@ -226,24 +364,43 @@ class Example:
             self.dof_qd_per_env = articulation_builder.joint_dof_count
 
         # add a table
-        self.builder.add_shape_box(-1, wp.transform(wp.vec3(0, 0, 50), wp.quat_identity()), hx=40, hy=10, hz=40)
+        table_cfg = ModelBuilder.ShapeConfig()
+        table_cfg.mu = self.table_friction
+        self.builder.add_shape_box(
+            -1,
+              wp.transform(wp.vec3(0, 0 + self.transform_down, 50), wp.quat_identity()), 
+              hx=self.table_length/2, hy=self.table_height/2, hz=self.table_width/2,
+              cfg =table_cfg
+              )
 
         # add the T-shirt
-        usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
-        usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
-        mesh_points = np.array(usd_geom.GetPointsAttr().Get())
-        mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
+
+        (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_processed.obj"))
+        # (mesh_points, mesh_indices ) = newton.geometry.utils.remesh(mesh_points, mesh_indices) 
         vertices = [wp.vec3(v) for v in mesh_points]
+
+        print(len(mesh_points))
+
+
+        # for .usd files using Usd
+        # usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
+        # usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
+        # usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
+        # mesh_points = np.array(usd_geom.GetPointsAttr().Get())
+        # mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
+        # vertices = [wp.vec3(v) for v in mesh_points]
 
         if self.add_cloth:
             self.builder.add_cloth_mesh(
                 vertices=vertices,
                 indices=mesh_indices,
-                rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), np.pi / 2),
-                pos=wp.vec3(0.0, 18.0, -70.0),
+                # rot=wp.quat_identity(),
+                rot=wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -np.pi / 2),
+                # pos=wp.vec3(0.0, 18.0 + self.transform_down, -70.0),
+                pos=wp.vec3(0.0, 9.0 + self.transform_down, 35.0),
                 vel=wp.vec3(0.0, 0.0, 0.0),
                 density=0.02,
-                scale=1.0,
+                scale=110.0,
                 tri_ke=self.tri_ke,
                 tri_ka=self.tri_ka,
                 tri_kd=self.tri_kd,
@@ -254,13 +411,16 @@ class Example:
 
             self.builder.color()
         self.model = self.builder.finalize(requires_grad=False)
+
         self.model.soft_contact_ke = self.soft_contact_ke
         self.model.soft_contact_kd = self.soft_contact_kd
         self.model.soft_contact_mu = self.self_contact_friction
 
+        self.actions_executed = []
+
         if num_frames is None:
             if self.add_robot:
-                episode_duration = np.sum(self.transition_duration)
+                episode_duration = np.sum(self.robot1_transition_duration)
             else:
                 episode_duration = 10.0
 
@@ -275,12 +435,39 @@ class Example:
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
-        self.target_joint_qd = wp.empty_like(self.state_0.joint_qd)
+        self.robot_target_joint_qd = wp.empty_like(self.state_0.joint_qd)
 
         self.control = self.model.control()
         self.contacts = self.model.collide(self.state_0)
 
         self.sim_time = 0.0
+
+         #we are hard coding keypoints here
+
+        # self.keypoint_positions = {
+        #     'top_left': (31, 7 + self.transform_down, 60),
+        #     # 'top_left': (26, 10, 54),
+        #     'top_right': (-29, 7 + self.transform_down, 60),
+        #     # 'top_right': (-26, 10, 55),
+        #     'left_shoulder': (15, 7 + self.transform_down, 78),
+        #     'right_shoulder': (-18, 7 + self.transform_down, 80),
+        #     'bottom_left': (15, 7 + self.transform_down, 20),
+        #     'bottom_right': (-18, 7 + self.transform_down, 20),
+        # }
+
+        self.keypoint_positions = {
+            'top_left': (33, 0.7, 61),
+            # 'top_left': (26, 10, 54),
+            'top_right': (-33, 0.7, 61),
+            # 'top_right': (-26, 10, 55),
+            'left_shoulder': (11.6, 0.7, 64),
+            'right_shoulder': (-12, 0.7, 64),
+            'bottom_left': (12, 0.7, 39),
+            'bottom_right': (-10, 0.7, 39),
+        }
+
+        self.keypoint_vertices = []
+        self.closest_mesh_positions = []
 
         # initialize robot solver
         self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
@@ -304,11 +491,12 @@ class Example:
                 collision_detection_interval=-1,
             )
 
+
         if self.stage_path is not None:
             self.renderer = newton.utils.SimRendererUsd(
                 stage=self.stage_path,
                 model=self.model,
-                scaling=0.05,
+                scaling=0.05, #0.05 originally
                 show_joints=False,
                 show_particles=False,
                 # near_plane=0.01,
@@ -322,42 +510,93 @@ class Example:
         # graph capture
         if self.add_cloth:
             self.capture_cuda_graph()
+    
+    def find_closest_mesh_vertices(self):
+        for k,pos in self.keypoint_positions.items():
+            pos = wp.vec3(*pos)
+            
+            closest_vertex = None
+            closest_distance = float('inf')
 
-    def set_up_control(self):
+            particles = self.state_0.particle_q.numpy()
+
+            for i, vertex in enumerate(particles):
+                distance = wp.length(vertex - pos)
+                if distance < closest_distance:
+                    closest_distance = distance
+                    closest_vertex = i
+            
+            self.keypoint_vertices.append(closest_vertex)
+            self.closest_mesh_positions.append(particles[closest_vertex])
+
+            print(f"Closest vertex to {k} at position {pos} is vertex {closest_vertex} at pos {particles[closest_vertex]} with distance {closest_distance:.4f}")
+
+    def get_current_keypoint_positions(self):
+        keypoint_names = list(self.keypoint_positions.keys())
+        
+        current_keypoint_positions = {}
+        for index, vertex in enumerate(self.keypoint_vertices):
+            current_particles = self.state_0.particle_q.numpy()
+
+            pos = current_particles[vertex]
+            current_keypoint_positions[keypoint_names[index]] = torch.tensor(pos, dtype=torch.float32)
+        return current_keypoint_positions
+
+    def render_keypoints(self):
+        positions = []
+        for index in self.keypoint_vertices:
+            current_particles = self.state_0.particle_q.numpy()
+
+            pos = current_particles[index]
+
+            positions.append(wp.vec3(*pos))
+            # self.renderer.render_sphere(name=f"sphere {index}", pos=pos, rot=wp.quat_identity(), radius=1.5, color=(0, 0, 1))
+
+        self.renderer.render_points(
+            points= positions,
+            name=f"data_keypoints",
+            colors=(0, 0, 1),
+            radius=1.0,
+            as_spheres=True
+        )
+
+    def set_up_control(self): #this function essentially sets up control for the endeffector position and orientation 
         wp.set_module_options({"enable_backward": True})
         
         self.control = self.model.control()
 
         # we are controlling the velocity
-        out_dim = 6
-        in_dim = self.model.joint_dof_count
+        out_dim = 6 # [x,y,z ,qx, qy, qz]
+        in_dim = 9 #self.model.joint_dof_count
 
-        def onehot(i, out_dim):
+        def onehot(i, out_dim): #one component is 1, rest are 0
             x = wp.array([1.0 if j == i else 0.0 for j in range(out_dim)], dtype=float)
             return x
 
-        self.Jacobian_one_hots = [onehot(i, out_dim) for i in range(out_dim)]
+        self.robot1_Jacobian_one_hots = [onehot(i, out_dim) for i in range(out_dim)] #matrix is out_dim x in_dim
+        self.robot2_Jacobian_one_hots = [onehot(i, out_dim) for i in range(out_dim)] #matrix is out_dim x in_dim
 
-        # for robot control
-        self.delta_q = wp.empty(self.model.joint_count, dtype=float)
-        self.joint_q_des = wp.array(self.model.joint_q.numpy(), dtype=float)
-
-        @wp.kernel
-        def compute_body_out(body_qd: wp.array(dtype=wp.spatial_vector), body_out: wp.array(dtype=float)):
+        @wp.kernel 
+        def compute_body_out(body_qd: wp.array(dtype=wp.spatial_vector), ee_id: int , ee_offset: wp.transform, body_out: wp.array(dtype=float)):
             # TODO verify transform twist
-            mv = transform_twist(wp.static(self.endeffector_offset), body_qd[wp.static(self.endeffector_id)])
+            mv = transform_twist(ee_offset, body_qd[(ee_id)])
             for i in range(6):
                 body_out[i] = mv[i]
 
         self.compute_body_out_kernel = compute_body_out
         self.temp_state_for_jacobian = self.model.state(requires_grad=True)
 
-        self.body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
+        self.robot1_body_out = wp.empty(out_dim, dtype=float, requires_grad=True) #output buffer for compute_body_out_kernel
+        self.robot2_body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
 
-        self.J_flat = wp.empty(out_dim * in_dim, dtype=float)
-        self.J_shape = wp.array((out_dim, in_dim), dtype=int)
-        self.ee_delta = wp.empty(1, dtype=wp.spatial_vector)
-        self.initial_pose = self.model.joint_q.numpy()
+        self.robot1_J_flat = wp.empty(out_dim * in_dim, dtype=float)
+        self.robot2_J_flat = wp.empty(out_dim * in_dim, dtype=float) 
+
+        self.ee_delta_right = wp.empty(1, dtype=wp.spatial_vector) #desired end effector delta
+        self.ee_delta_left = wp.empty(1, dtype=wp.spatial_vector) #desired end effector delta
+        
+        self.initial_pose_right = self.model.joint_q.numpy()[0:9]
+        self.initial_pose_left = self.model.joint_q.numpy()[9:18]
 
     def capture_cuda_graph(self):
         if self.cuda_graph is None:
@@ -378,12 +617,13 @@ class Example:
     def create_articulation(self, builder):
         asset_path = newton.utils.download_asset("franka_description")
 
+        #Robot 1 (Right robot) - joints 0-8
         newton.utils.parse_urdf(
             str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(
-                (-50, -20, 50),
+                (-(self.table_length/2 + 17), -20, 50),
                 # (-0.5, -0.2, 0.5),
                 wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),
             ),
@@ -393,166 +633,371 @@ class Example:
             collapse_fixed_joints=True,
             force_show_colliders=False,
         )
-        builder.joint_q[:6] = [0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307]
+        # builder.joint_q[0:6] = [0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307] 
+        #there is actually 9 joints, not sure why we only control 6..
 
-        clamp_close_activation_val = 0.06
-        clamp_open_activation_val = 0.8
+        self.robot1_joint_start = 0
+        self.robot1_joint_count = builder.joint_dof_count  # Should be 9
+        self.robot1_body_start = 0
+        self.robot1_body_count = builder.body_count        # Should be 9
+        self.endeffector_right_id = builder.body_count - 3  # Should be 6 
 
-        self.robot_key_poses = np.array(
-            [
-                # translation_duration, gripper transform (3D position, 4D quaternion), gripper open (1) or closed (0)
-                # # top left
-                [3, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [2, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, 0.26, 0.16, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, 0.12, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [3, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                # bottom right
-                [2, 0.15, 0.21, 0.33, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [3, 0.15, 0.10, 0.33, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [3, 0.15, 0.10, 0.33, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, 0.15, 0.18, 0.33, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [3, -0.02, 0.18, 0.33, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1, -0.02, 0.18, 0.33, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                # top left
-                [2, -0.28, 0.18, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [2, -0.28, 0.10, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [2, -0.28, 0.10, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, -0.18, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [3, 0.05, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1, 0.05, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                # # bottom left
-                [3, -0.18, 0.105, 0.30, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [3, -0.18, 0.10, 0.30, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, -0.03, 0.21, 0.30, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [3, -0.03, 0.21, 0.30, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, -0.03, 0.21, 0.30, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                # bottom
-                [2, -0.0, 0.20, 0.21, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [2, -0.0, 0.092, 0.21, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [2, -0.0, 0.092, 0.21, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [2, -0.0, 0.25, 0.21, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1, -0.0, 0.25, 0.3, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1.5, -0.0, 0.25, 0.4, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1.5, -0.0, 0.25, 0.5, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-                [1, -0.0, 0.25, 0.5, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-                [1, 0.0, 0.30, 0.55, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-            ],
-            dtype=np.float32,
+        print(f"Robot 1: joints {self.robot1_joint_start}-{self.robot1_joint_start + self.robot1_joint_count - 1}")
+        print(f"Robot 1: bodies {self.robot1_body_start}-{self.robot1_body_start + self.robot1_body_count - 1}")
+        print(f"Robot 1 end-effector ID: {self.endeffector_right_id}")
+
+        # Robot 2 (Left robot) - joints 9-17
+        newton.utils.parse_urdf(
+            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            builder,
+            up_axis=self.up_axis,
+            xform=wp.transform(
+                ((self.table_length/2 + 17), -20, 50), #remember that the base of the robot has some length
+                # (-0.5, -0.2, 0.5),
+                # wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),
+                wp.quat_rpy(math.pi * 0.5, 0.0, math.pi), #z x y
+            ),
+            floating=False,
+            scale=100,  # unit: cm
+            enable_self_collisions=False,
+            collapse_fixed_joints=True,
+            force_show_colliders=False,
         )
-        self.targets = self.robot_key_poses[:, 1:]
-        self.targets = self.robot_key_poses[:, 1:]
-        self.targets[:, :3] = self.targets[:, :3] * 100.0
-        self.transition_duration = self.robot_key_poses[:, 0]
-        self.target = self.targets[0]
+        # builder.joint_q[9:15] = [0.0, 0.0, 0.0, -1.5695, 0.0, 2.5307] # yellow joint | green joint are the ones being controlled
 
-        self.robot_key_poses_time = np.cumsum(self.robot_key_poses[:, 0])
-        self.endeffector_id = builder.body_count - 3
-        self.endeffector_offset = wp.transform([0.0, 0.0, 22], wp.quat_identity())
+        builder.joint_q = [
+            -0.18053661,
+         -0.8374746,  
+          0.05536749, 
+          -2.7866921,   
+          0.03760305, 
+          2.5249953, 
+          0.17684303,  
+          2.0707765,
+           2.073893,
+
+           -0.18053661,
+         -0.8374746,  
+          0.05536749, 
+          -2.7866921,   
+          0.03760305, 
+          2.5249953, 
+          3.31684303,  
+          2.0707765,
+           2.073893,
+        # -0.57570827,
+        #  -0.41768748,
+        #    0.5946156,
+        # -2.2932317,
+        #  -0.79767406,
+        #    2.6815796,
+        #     1.8319724,
+        # 2.0730586,
+        #    2.075042 
+        ]
+
+        self.robot2_joint_start = self.robot1_joint_count  # Should be 9
+        self.robot2_joint_count = builder.joint_dof_count - self.robot1_body_count  # Should be 9
+        self.robot2_body_start = self.robot1_body_count   # Should be 9
+        self.robot2_body_count = builder.body_count - self.robot1_body_count        # Should be 9
+        self.endeffector_left_id = builder.body_count - 3  # Should be 15 (9 + 6)
+
+        print(f"Robot 2: joints {self.robot2_joint_start}-{self.robot2_joint_start + self.robot2_joint_count - 1}")
+        print(f"Robot 2: bodies {self.robot2_body_start}-{self.robot2_body_start + self.robot2_body_count - 1}")
+        print(f"Robot 2 end-effector ID: {self.endeffector_left_id}")
+
+        # Total system verification
+        print(f"Total joints: {builder.joint_dof_count} (should be 18)")
+        print(f"Total bodies: {builder.body_count} (should be 18)")
+
+        self.clamp_close_activation_val = 0.00
+        self.clamp_open_activation_val = 0.8
+
+        self.robot1_key_poses = np.empty((0, 9))
+        self.robot2_key_poses = np.empty((0, 9))
+
+        self.robot1_key_poses_time = np.cumsum(self.robot1_key_poses[:,0])
+        self.robot2_key_poses_time = np.cumsum(self.robot1_key_poses[:,0])
+
+        self.endeffector_offset = wp.transform([0.0, 0.0, 22], wp.quat_identity()) #transformation from end effector to the gripper I believe
+
+
 
     def compute_body_jacobian(
         self,
         model: Model,
+        robot_id: int,
         joint_q: wp.array,
         joint_qd: wp.array,
         include_rotation: bool = False,
     ):
         """
         Compute the Jacobian of the end effector's velocity related to joint_q
-
         """
 
         joint_q.requires_grad = True
         joint_qd.requires_grad = True
 
-        in_dim = model.joint_dof_count
+        # print(f"model.joint_dof_count{model.joint_dof_count}") # 18 with 2
+        in_dim = 9
+        # in_dim = 9
         out_dim = 6 if include_rotation else 3
 
         tape = wp.Tape()
         with tape:
-            eval_fk(model, joint_q, joint_qd, self.temp_state_for_jacobian)
-            wp.launch(
-                self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd], outputs=[self.body_out],
-                # device = model.device
-            )
+            eval_fk(model, joint_q, joint_qd, self.temp_state_for_jacobian) # warp kernel to eval forward kinematics to update body_q and body_qd based on the joint_q and joint_qd but updates updates the state's body information for self.temp_state_for_jacobian
+
+            if (robot_id == 1):
+                #extract robot 1 end effector twist
+                wp.launch(
+                    self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd, self.endeffector_right_id, self.endeffector_offset], outputs=[self.robot1_body_out], #transform state body_qd using end effector offset
+                )
+            else:
+                #extract robot 2 end effector twist
+                wp.launch(
+                    self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd, self.endeffector_left_id, self.endeffector_offset], outputs=[self.robot2_body_out], #transform state body_qd using end effector offset
+                )
 
         for i in range(out_dim):
-            tape.backward(grads={self.body_out: self.Jacobian_one_hots[i]})
-            wp.copy(self.J_flat[i * in_dim : (i + 1) * in_dim], joint_qd.grad)
+            if (robot_id == 1):
+                tape.backward(grads={self.robot1_body_out: self.robot1_Jacobian_one_hots[i]})
+                robot1_grad = joint_qd.grad.numpy()[0:9]
+                wp.copy(self.robot1_J_flat[i * in_dim : (i + 1) * in_dim], wp.array(robot1_grad, dtype=float))
+            else:
+                tape.backward(grads={self.robot2_body_out: self.robot2_Jacobian_one_hots[i]})
+                robot2_grad = joint_qd.grad.numpy()[9:18]
+                wp.copy(self.robot2_J_flat[i * in_dim : (i + 1) * in_dim], wp.array(robot2_grad, dtype=float)) 
+
             tape.zero()
+    
+    
+    def generate_action_sequence(self):
+        current_cloth_keypoints = self.get_current_keypoint_positions()
+        for key,item in current_cloth_keypoints.items():
+            current_cloth_keypoints[key][1] -= 0.9 #move down slightly
+            if ("shoulder" in key):
+               current_cloth_keypoints[key][1] -= 0.3 #move even more 
+
+        action_mappings = self.state_machine(current_cloth_keypoints) #can be multiple 
+
+        print(f"length of updated key robot poses {len(self.robot1_key_poses)}")
+        # print(action_mappings)
+
+        for action_string in action_mappings.keys():
+            print(f"Would Execute Action: {action_string}")
+
+        for action_string in action_mappings.keys():
+            if action_string in self.actions_executed:
+                return None #do not do it if string is there already
+            
+        print("action is not in list")
+        
+        for action_string in action_mappings.keys():
+            self.actions_executed.append(action_string)
+                
+        for action_string in action_mappings.keys():
+            print(f"\033[91m Executing Action: {action_string} \033[0m")
+
+        for action_string, action in action_mappings.items():
+            #determine whether this is for left or right side
+
+            for acts_primitives, stage_steps in action:
+                acts_primitives = torch.stack(acts_primitives) # to support 
+
+                stage_times = [math.ceil(3.0 * step * self.frame_dt) for step in stage_steps]
+                waypoint_pos = acts_primitives[:,:3]
+                gripper_pos = [self.clamp_close_activation_val if binary > 0 else self.clamp_open_activation_val for binary in acts_primitives[:, 3:]]
+
+                # ok, so no need for any tensor stuff
+                action_primitive_robot_poses = [] 
+                for i in range(len(acts_primitives)):
+                    # translation_duration, gripper transform (3D position, 4D quaternion), gripper open or closed val
+                    action_primitive_robot_poses.append([stage_times[i], *waypoint_pos[i], *(combined_rotation()), gripper_pos[i] ])
+
+                #execute actions based on right or left side 
+                if "right" in action_string.casefold():
+                    # print(f"action_primitive_robot_poses: {action_primitive_robot_poses}")
+                    self.robot1_key_poses = np.concatenate([self.robot1_key_poses, action_primitive_robot_poses], axis=0)
+
+                    # print(f"updated robot key poses: {self.robot1_key_poses}")
+                    self.robot1_key_poses_time = np.cumsum(self.robot1_key_poses[:, 0])
+                    self.robot1_transition_duration = self.robot1_key_poses[:, 0] 
+                    self.robot1_targets = self.robot1_key_poses[:, 1:]
+                else:
+                    self.robot2_key_poses = np.concatenate([self.robot2_key_poses, action_primitive_robot_poses], axis=0)
+
+                    self.robot2_key_poses_time = np.cumsum(self.robot2_key_poses[:, 0])
+                    self.robot2_transition_duration = self.robot2_key_poses[:, 0] 
+                    self.robot2_targets = self.robot2_key_poses[:, 1:]
+
+    def generate_action_target(self):
+        robot1_last_time = self.robot1_key_poses_time[-1] if len(self.robot1_key_poses_time) > 0 else None
+        robot2_last_time = self.robot2_key_poses_time[-1] if len(self.robot2_key_poses_time) > 0 else None
+
+        if robot1_last_time is None:
+            print("Right Robot: No more Actions to Execute! Generate More ")
+            # zero_velocities = np.zeros(self.model.joint_dof_count, dtype=np.float32)
+            # self.robot_target_joint_qd.assign(zero_velocities)
+            self.generate_action_sequence() 
+        
+        robot1_current_interval = np.searchsorted(self.robot1_key_poses_time, self.sim_time)
+        if robot1_current_interval >= len(self.robot1_targets):
+            self.generate_action_sequence()
+            return
+
+        self.robot1_target = self.robot1_targets[robot1_current_interval]
+        print("Right Robot Moving")
+
+        if robot2_last_time is None:
+            print("Left Robot: No more Actions to Execute! Generate More ")
+            self.generate_action_sequence()
+
+        robot2_current_interval = np.searchsorted(self.robot2_key_poses_time, self.sim_time)
+        if robot2_current_interval >= len(self.robot2_targets):
+            self.generate_action_sequence()
+            return
+
+        self.robot2_target = self.robot2_targets[robot2_current_interval]
+        print("left Robot Moving")
+
 
     def generate_control_joint_qd(
         self,
         state_in: State,
     ):
-        t_mod = (
-            self.sim_time
-            if self.sim_time < self.robot_key_poses_time[-1]
-            else self.sim_time % self.robot_key_poses_time[-1]
-        )
-        include_rotation = True
-        current_interval = np.searchsorted(self.robot_key_poses_time, t_mod)
-        self.target = self.targets[current_interval]
+        """Gererate control joint velocities for both robots simultaneously based on the current state and target pose. """
 
+        self.generate_action_sequence()
+        self.generate_action_target()
+
+        #delta pose for robot 1 based on our target and end effector transform
         wp.launch(
             compute_ee_delta,
             dim=1,
             inputs=[
                 state_in.body_q,
                 self.endeffector_offset,
-                self.endeffector_id,
+                self.endeffector_right_id,
                 self.bodies_per_env,
-                wp.transform(*self.target[:7]),
+                wp.transform(*self.robot1_target[:7]), #our target is cast to wp.transform
             ],
-            outputs=[self.ee_delta],
+            outputs=[self.ee_delta_right],
             # device = self.device
+        )
+
+        #delta pose for robot 2 based on our target and end effector transform
+        wp.launch(
+            compute_ee_delta,
+            dim=1,
+            inputs=[
+                state_in.body_q,
+                self.endeffector_offset,
+                self.endeffector_left_id,
+                self.bodies_per_env,
+                wp.transform(*self.robot2_target[:7]), #our target is cast to wp.transform
+            ],
+            outputs=[self.ee_delta_left],
+            # device = self.device
+        )
+
+        #do for both robots
+        self.compute_body_jacobian(
+            self.model,
+            1,
+            state_in.joint_q,
+            state_in.joint_qd,
+            include_rotation=True,
         )
 
         self.compute_body_jacobian(
             self.model,
+            2,
             state_in.joint_q,
             state_in.joint_qd,
-            include_rotation=include_rotation,
+            include_rotation=True,
         )
-        J = self.J_flat.numpy().reshape(-1, self.model.joint_dof_count)
-        delta_target = self.ee_delta.numpy()[0]
-        J_inv = np.linalg.pinv(J)
 
-        # 2. Compute null-space projector
-        #    I is size [num_joints x num_joints]
-        I = np.eye(J.shape[1], dtype=np.float32)
-        N = I - J_inv @ J
+        # Create full joint velocity array (18 DOF)
+        full_delta_q = np.zeros(self.model.joint_dof_count, dtype=np.float32)
+        
+        # do this for right robot
+        robot1_J = self.robot1_J_flat.numpy().reshape(-1, 9)
 
-        q = state_in.joint_q.numpy()
+        robot1_delta_target = self.ee_delta_right.numpy()[0]
+        robot1_J_inv = np.linalg.pinv(robot1_J)
+
+        # 2. Compute null-space projector - I is size [num_joints x num_joints]
+        I = np.eye(robot1_J.shape[1], dtype=np.float32)
+        N = I - robot1_J_inv @ robot1_J
+
+        q_robot1 = state_in.joint_q[0:9].numpy()
 
         # 3. Define a desired "elbow-up" reference posture
-        #    (For example, one that keeps joint 2 or 3 above a certain angle.)
-        #    Adjust indices and angles to your robot's kinematics.
-        q_des = q.copy()
-        q_des[1:] = self.initial_pose[1:]  # e.g., set elbow joint around 1 rad to keep it up
+        q_des_robot1 = q_robot1.copy()
+        q_des_robot1[1:] = self.initial_pose_right[1:]  # e.g., set elbow joint around 1 rad to keep it up
 
-        # 4. Define a null-space velocity term pulling joints toward q_des
-        #    K_null is a small gain so it doesn't override main task
+        # 4. Define a null-space velocity term pulling joints toward q_des - K_null is a small gain so it doesn't override main task
         K_null = 1.0
-        delta_q_null = K_null * (q_des - q)
+        delta_q_null = K_null * (q_des_robot1 - q_robot1)
 
         # 5. Combine primary task and null-space controller
-        delta_q = J_inv @ delta_target + N @ delta_q_null
+        delta_q_robot1 = robot1_J_inv @ robot1_delta_target + N @ delta_q_null
 
         # Apply gripper finger control
-        delta_q[-2] = self.target[-1] * 4 - q[-2]
-        delta_q[-1] = self.target[-1] * 4 - q[-1]
+        delta_q_robot1[7] = self.robot1_target[-1] * 6 - q_robot1[7]
+        delta_q_robot1[8] = self.robot1_target[-1] * 6 - q_robot1[8]
 
-        self.target_joint_qd.assign(delta_q)
+        full_delta_q[0:9] = delta_q_robot1
 
-    def step(self):
-        self.generate_control_joint_qd(self.state_0)
+        #####
+        # #### 
+        ###
+
+         # do this for left robot
+        robot2_J = self.robot2_J_flat.numpy().reshape(-1, 9)
+
+        robot2_delta_target = self.ee_delta_left.numpy()[0]
+        robot2_J_inv = np.linalg.pinv(robot2_J)
+
+        # 2. Compute null-space projector - I is size [num_joints x num_joints]
+        I = np.eye(robot2_J.shape[1], dtype=np.float32)
+        N = I - robot2_J_inv @ robot2_J
+
+        q_robot2 = state_in.joint_q.numpy()[9:18]
+
+        # 3. Define a desired "elbow-up" reference posture
+        q_des_robot2 = q_robot2.copy()
+        q_des_robot2[1:] = self.initial_pose_left[1:]  # e.g., set elbow joint around 1 rad to keep it up
+
+        # 4. Define a null-space velocity term pulling joints toward q_des - K_null is a small gain so it doesn't override main task
+        K_null = 1.0
+        delta_q_null = K_null * (q_des_robot2 - q_robot2)
+
+        # 5. Combine primary task and null-space controller
+        delta_q_robot2 = robot2_J_inv @ robot2_delta_target + N @ delta_q_null
+
+        # Apply gripper finger control
+        delta_q_robot2[7] = self.robot2_target[-1] * 6 - q_robot2[7]
+        delta_q_robot2[8] = self.robot2_target[-1] * 6 - q_robot2[8]
+
+        full_delta_q[9:18] = delta_q_robot2
+        
+        self.robot_target_joint_qd.assign(full_delta_q)
+
+
+    def step(self): 
+        # okay so we need to wait for the cloth to fall down, before we use the state machine
+        if (self.cur_frame > 49):
+            self.generate_control_joint_qd(self.state_0) #originally we input a sequence of waypoints, but now we need to generate control dynamically
+            print(f"cur_frame: {self.builder.joint_q}, {self.state_0.joint_q}")        
+
         if self.use_cuda_graph:
             wp.capture_launch(self.cuda_graph)
             self.sim_time += self.sim_dt * self.num_substeps
         else:
             self.integrate_frame()
+        
+        self.cur_frame += 1
 
     def integrate_frame(self):
         for _step in range(self.num_substeps):
@@ -569,7 +1014,7 @@ class Example:
                 # Update the robot pose - this will modify state_0 and copy to state_1
                 self.model.shape_contact_pair_count = 0
 
-                self.state_0.joint_qd.assign(self.target_joint_qd)
+                self.state_0.joint_qd.assign(self.robot_target_joint_qd)
                 # Just update the forward kinematics to get body positions from joint coordinates
                 self.robot_solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
 
@@ -588,21 +1033,148 @@ class Example:
 
             self.sim_time += self.sim_dt
 
-    def render(self):
+    def render(self, frame_idx):
         if self.renderer is None:
             return
 
         with wp.ScopedTimer("render", active=False):
             self.renderer.begin_frame(self.sim_time)
             self.renderer.render(self.state_0)
+            # self._render_key_poses()
+
+            if len(self.keypoint_vertices) >0:
+                self.render_keypoints()
             self.renderer.end_frame()
 
-            if self.renderer:
-                print(f"Saving USD stage... {frame_idx}")
-                self.renderer.save()
+            # if self.renderer:
+            #     print(f"Saving USD stage... {frame_idx}")
+            #     self.renderer.save()
+    
+    def state_machine(self, keypoint_positions):
+        top_midpoint = (keypoint_positions['top_right'] + keypoint_positions['top_left'])/2
+        bottom_midpoint = (keypoint_positions['bottom_right'] + keypoint_positions['bottom_left'])/2
 
+        alpha = 0.8
+        bottom_right_quarter_point = alpha * bottom_midpoint + (1-alpha) * keypoint_positions['bottom_right']
+        bottom_left_quarter_point = alpha * bottom_midpoint + (1-alpha) * keypoint_positions['bottom_left']
 
-if __name__ == "__main__":
+        right_midpoint = (keypoint_positions['right_shoulder'] + keypoint_positions['bottom_right'])/2 
+        left_midpoint = (keypoint_positions['left_shoulder'] + keypoint_positions['bottom_left'])/2 
+
+        arm_length = np.linalg.norm(keypoint_positions['right_shoulder'] - keypoint_positions['top_right']) * 1.3
+
+        right_shoulder_to_arm_fold = (bottom_right_quarter_point - keypoint_positions['right_shoulder'])
+        right_arm_place_point = keypoint_positions['right_shoulder'] + (right_shoulder_to_arm_fold/np.linalg.norm(right_shoulder_to_arm_fold))*arm_length
+
+        left_shoulder_to_arm_fold = (bottom_left_quarter_point - keypoint_positions['left_shoulder'])
+        left_arm_place_point = keypoint_positions['left_shoulder'] + (left_shoulder_to_arm_fold/np.linalg.norm(left_shoulder_to_arm_fold))*arm_length
+
+        right_should_arm_double_fold = keypoint_positions['bottom_right'] + (keypoint_positions['right_shoulder'] - right_arm_place_point) * 0.8
+        left_should_arm_double_fold = keypoint_positions['bottom_left'] + (keypoint_positions['left_shoulder'] - left_arm_place_point) * 0.8
+
+        self.renderer.render_sphere(name="top", pos=wp.vec3(*top_midpoint.tolist()), rot=wp.quat_identity(), radius=1.0, color=(0, 1, 0), visible=True) 
+        self.renderer.render_sphere(name="bottom", pos=wp.vec3(*bottom_midpoint.tolist()), rot=wp.quat_identity(), radius=1.0, color=(0, 1, 0)) 
+
+        self.renderer.render_line_strip(
+            name="top1",
+            vertices=np.array([top_midpoint, bottom_midpoint]),
+            color=(1.0, 0.5, 0.0), #Orange
+            radius=0.4,
+            visible=True,
+        )
+
+        self.renderer.render_line_strip(
+            name="top2",
+            vertices=np.array([keypoint_positions['top_right'], keypoint_positions['right_shoulder']]),
+            color=(0.0, 0.6, 0.6), #teal
+            radius=0.4,
+            visible=True,
+        )
+
+        self.renderer.render_line_strip(
+            name="top3",
+            vertices=np.array([keypoint_positions['top_left'], keypoint_positions['left_shoulder']]),
+            color=(0.5, 0.0, 0.5), #purple
+            radius=0.4,
+            visible=True,
+        )
+
+        print(f"Cross Product Right Arm: X:{np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[0]:.2f} Y: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1]:.2f} Z: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[2]:.2f}")
+
+        print(f"Cross Product Left Arm: X:{np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[0]:2f} Y: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1]:.2f} Z: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[2]:.2f}")
+        
+        is_right_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1] > 0
+        is_left_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1] < 0
+        #If the right arm is really on the right
+        
+        action = []
+
+        # is_right_arm_folded = True
+        # is_left_arm_folded = True
+        
+        if not is_right_arm_folded and not is_left_arm_folded:
+             return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
+                keypoint_positions['top_right'], right_arm_place_point, 24.0 - 10.0
+            )], 
+            "Fold Left Arm": [self.action_primitive_maker.pick_and_place_primitive(
+                keypoint_positions['top_left'], left_arm_place_point, 24.0 - 10.0
+            )
+            ]}
+        if not is_right_arm_folded:
+            # return [{"pick":keypoint_positions['top_right'], "place":right_arm_place_point}]
+            return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
+                keypoint_positions['top_right'], right_arm_place_point, 24.0 - 10.0
+            )]}
+        elif not is_left_arm_folded:
+            #  return [{"pick":keypoint_positions['top_left'], "place":left_arm_place_point}]
+            return {"Fold Left Arm": [self.action_primitive_maker.pick_and_place_primitive(
+                keypoint_positions['top_left'], left_arm_place_point, 24.0 - 10.0
+            )]}
+        elif is_right_arm_folded and is_left_arm_folded:
+            # return [{"pick":keypoint_positions['bottom_left'], "place":left_should_arm_double_fold},
+            #           {"pick":keypoint_positions['bottom_right'], "place":right_should_arm_double_fold}]
+
+            # return [{"place":keypoint_positions['bottom_left'], "pick":keypoint_positions['left_shoulder']},
+            #       {"place":keypoint_positions['bottom_right'], "pick":keypoint_positions['right_shoulder']}]
+
+            return { "Fold Cloth Top to Bottom: Left side": [self.action_primitive_maker.pick_and_place_primitive(
+                keypoint_positions['left_shoulder'], keypoint_positions['bottom_left'], 25.0 - 10.0
+            )], "Fold Cloth Top to Bottom: Right side": [self.action_primitive_maker.pick_and_place_primitive(
+                keypoint_positions['right_shoulder'], keypoint_positions['bottom_right'], 25.0 - 10.0
+            )]}
+
+        print("State machine did not find any actions to generate, heuristic is not tuned ")
+        return {}
+            # print("left and right arm are folded")
+            # action = [{"place":keypoint_positions['left_shoulder'], "pick":keypoint_positions['bottom_left']}, 
+            #     {"place":keypoint_positions['right_shoulder'], "pick":keypoint_positions['bottom_right']},]
+    
+        #rotation around the z axis
+        # if len(action) == 0:
+        #     return None
+
+    def _render_key_poses(self):
+        keypoints = [
+            (0.31, 0.12, 0.60), #top left keypoints
+            (-0.28, 0.10, 0.60), #top right keypoint
+            (0.15, 0.12, 0.80), #top sleeve left 
+            (-0.18, 0.10, 0.80), #top sleeve right
+            (0.15, 0.12, 0.20), #bottom left
+            (-0.18, 0.12, 0.20), #bottom right
+        ]
+
+        keypoints = [(x*100, y*100, z*100) for (x, y, z) in keypoints]
+        all_keypoints = [(x*100, y*100, z*100) for (x, y, z) in all_keypoints]
+
+        self.renderer.render_points(
+            points=keypoints,
+            name=f"data",
+            colors=(1, 0, 0),
+            radius=1.0,
+            as_spheres=True
+        )
+
+if __name__ == "__main__":#
     import argparse
 
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -630,14 +1202,18 @@ if __name__ == "__main__":
         for frame_idx in range(example.num_frames):
             example.step()
 
+            if (frame_idx == 49):
+                example.find_closest_mesh_vertices()
+
             if example.cloth_solver and not (frame_idx % 10):
                 example.cloth_solver.rebuild_bvh(example.state_0)
                 example.capture_cuda_graph()
 
-            example.render()
+            example.render(frame_idx)
 
-            print(f"[{frame_idx:4d}/{example.num_frames}]")
+            print(f"Frame [{frame_idx:4d}/{example.num_frames}], Time: [{frame_idx/60:.2f}]s")
 
+        # saving at every timestep artificially increases the file size
         if example.renderer:
             print("Saving USD stage...")
             example.renderer.save()
