@@ -17,19 +17,14 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import warp as wp
 
 from .types import (
-    GEO_BOX,
-    GEO_CAPSULE,
-    GEO_CONE,
-    GEO_CYLINDER,
-    GEO_MESH,
-    GEO_PLANE,
-    GEO_SDF,
-    GEO_SPHERE,
     SDF,
+    GeoType,
     Mesh,
     Vec3,
 )
@@ -58,7 +53,7 @@ def compute_sphere_inertia(density: float, r: float) -> tuple[float, wp.vec3, wp
 
 
 def compute_capsule_inertia(density: float, r: float, h: float) -> tuple[float, wp.vec3, wp.mat33]:
-    """Helper to compute mass and inertia of a solid capsule extending along the y-axis
+    """Helper to compute mass and inertia of a solid capsule extending along the z-axis
 
     Args:
         density: The capsule density
@@ -80,18 +75,19 @@ def compute_capsule_inertia(density: float, r: float, h: float) -> tuple[float, 
     Ia = mc * (0.25 * r * r + (1.0 / 12.0) * h * h) + ms * (0.4 * r * r + 0.375 * r * h + 0.25 * h * h)
     Ib = (mc * 0.5 + ms * 0.4) * r * r
 
-    I = wp.mat33([[Ia, 0.0, 0.0], [0.0, Ib, 0.0], [0.0, 0.0, Ia]])
+    # For Z-axis orientation: I_xx = I_yy = Ia, I_zz = Ib
+    I = wp.mat33([[Ia, 0.0, 0.0], [0.0, Ia, 0.0], [0.0, 0.0, Ib]])
 
     return (m, wp.vec3(), I)
 
 
 def compute_cylinder_inertia(density: float, r: float, h: float) -> tuple[float, wp.vec3, wp.mat33]:
-    """Helper to compute mass and inertia of a solid cylinder extending along the y-axis
+    """Helper to compute mass and inertia of a solid cylinder extending along the z-axis
 
     Args:
         density: The cylinder density
         r: The cylinder radius
-        h: The cylinder height (extent along the y-axis)
+        h: The cylinder height (extent along the z-axis)
 
     Returns:
 
@@ -103,18 +99,19 @@ def compute_cylinder_inertia(density: float, r: float, h: float) -> tuple[float,
     Ia = 1 / 12 * m * (3 * r * r + h * h)
     Ib = 1 / 2 * m * r * r
 
-    I = wp.mat33([[Ia, 0.0, 0.0], [0.0, Ib, 0.0], [0.0, 0.0, Ia]])
+    # For Z-axis orientation: I_xx = I_yy = Ia, I_zz = Ib
+    I = wp.mat33([[Ia, 0.0, 0.0], [0.0, Ia, 0.0], [0.0, 0.0, Ib]])
 
     return (m, wp.vec3(), I)
 
 
 def compute_cone_inertia(density: float, r: float, h: float) -> tuple[float, wp.vec3, wp.mat33]:
-    """Helper to compute mass and inertia of a solid cone extending along the y-axis
+    """Helper to compute mass and inertia of a solid cone extending along the z-axis
 
     Args:
         density: The cone density
         r: The cone radius
-        h: The cone height (extent along the y-axis)
+        h: The cone height (extent along the z-axis)
 
     Returns:
 
@@ -126,7 +123,8 @@ def compute_cone_inertia(density: float, r: float, h: float) -> tuple[float, wp.
     Ia = 1 / 20 * m * (3 * r * r + 2 * h * h)
     Ib = 3 / 10 * m * r * r
 
-    I = wp.mat33([[Ia, 0.0, 0.0], [0.0, Ib, 0.0], [0.0, 0.0, Ia]])
+    # For Z-axis orientation: I_xx = I_yy = Ia, I_zz = Ib
+    I = wp.mat33([[Ia, 0.0, 0.0], [0.0, Ia, 0.0], [0.0, 0.0, Ib]])
 
     return (m, wp.vec3(), I)
 
@@ -399,7 +397,7 @@ def compute_shape_inertia(
     """Computes the mass, center of mass and 3x3 inertia tensor of a shape
 
     Args:
-        type: The type of shape (GEO_SPHERE, GEO_BOX, etc.)
+        type: The type of shape (GeoType.SPHERE, GeoType.BOX, etc.)
         scale: The scale of the shape
         src: The source shape (Mesh or SDF)
         density: The density of the shape
@@ -409,10 +407,10 @@ def compute_shape_inertia(
     Returns:
         The mass, center of mass and 3x3 inertia tensor of the shape
     """
-    if density == 0.0 or type == GEO_PLANE:  # zero density means fixed
+    if density == 0.0 or type == GeoType.PLANE:  # zero density means fixed
         return 0.0, wp.vec3(), wp.mat33()
 
-    if type == GEO_SPHERE:
+    if type == GeoType.SPHERE:
         solid = compute_sphere_inertia(density, scale[0])
         if is_solid:
             return solid
@@ -420,7 +418,7 @@ def compute_shape_inertia(
             assert isinstance(thickness, float), "thickness must be a float for a hollow sphere geom"
             hollow = compute_sphere_inertia(density, scale[0] - thickness)
             return solid[0] - hollow[0], solid[1], solid[2] - hollow[2]
-    elif type == GEO_BOX:
+    elif type == GeoType.BOX:
         w, h, d = scale[0] * 2.0, scale[1] * 2.0, scale[2] * 2.0
         solid = compute_box_inertia(density, w, h, d)
         if is_solid:
@@ -429,7 +427,7 @@ def compute_shape_inertia(
             assert isinstance(thickness, float), "thickness must be a float for a hollow box geom"
             hollow = compute_box_inertia(density, w - thickness, h - thickness, d - thickness)
             return solid[0] - hollow[0], solid[1], solid[2] - hollow[2]
-    elif type == GEO_CAPSULE:
+    elif type == GeoType.CAPSULE:
         r, h = scale[0], scale[1] * 2.0
         solid = compute_capsule_inertia(density, r, h)
         if is_solid:
@@ -438,7 +436,7 @@ def compute_shape_inertia(
             assert isinstance(thickness, float), "thickness must be a float for a hollow capsule geom"
             hollow = compute_capsule_inertia(density, r - thickness, h - 2.0 * thickness)
             return solid[0] - hollow[0], solid[1], solid[2] - hollow[2]
-    elif type == GEO_CYLINDER:
+    elif type == GeoType.CYLINDER:
         r, h = scale[0], scale[1] * 2.0
         solid = compute_cylinder_inertia(density, r, h)
         if is_solid:
@@ -447,7 +445,7 @@ def compute_shape_inertia(
             assert isinstance(thickness, float), "thickness must be a float for a hollow cylinder geom"
             hollow = compute_cylinder_inertia(density, r - thickness, h - 2.0 * thickness)
             return solid[0] - hollow[0], solid[1], solid[2] - hollow[2]
-    elif type == GEO_CONE:
+    elif type == GeoType.CONE:
         r, h = scale[0], scale[1] * 2.0
         solid = compute_cone_inertia(density, r, h)
         if is_solid:
@@ -456,7 +454,7 @@ def compute_shape_inertia(
             assert isinstance(thickness, float), "thickness must be a float for a hollow cone geom"
             hollow = compute_cone_inertia(density, r - thickness, h - 2.0 * thickness)
             return solid[0] - hollow[0], solid[1], solid[2] - hollow[2]
-    elif type == GEO_MESH or type == GEO_SDF:
+    elif type == GeoType.MESH or type == GeoType.SDF:
         assert src is not None, "src must be provided for mesh or SDF shapes"
         if src.has_inertia and src.mass > 0.0 and src.is_solid == is_solid:
             m, c, I = src.mass, src.com, src.I
@@ -478,10 +476,273 @@ def compute_shape_inertia(
             I_new = wp.mat33([[Ixx, Ixy, Ixz], [Ixy, Iyy, Iyz], [Ixz, Iyz, Izz]])
 
             return m_new, c_new, I_new
-        elif type == GEO_MESH:
+        elif type == GeoType.MESH:
             assert isinstance(src, Mesh), "src must be a Mesh for mesh shapes"
             # fall back to computing inertia from mesh geometry
             vertices = np.array(src.vertices) * np.array(scale)
             m, c, I, _vol = compute_mesh_inertia(density, vertices, src.indices, is_solid, thickness)
             return m, c, I
     raise ValueError(f"Unsupported shape type: {type}")
+
+
+def verify_and_correct_inertia(
+    mass: float,
+    inertia: wp.mat33,
+    balance_inertia: bool = True,
+    bound_mass: float | None = None,
+    bound_inertia: float | None = None,
+    body_key: str | None = None,
+) -> tuple[float, wp.mat33, bool]:
+    """Verify and correct inertia values similar to MuJoCo's balanceinertia compiler setting.
+
+    This function checks for invalid inertia values and corrects them if needed. It performs
+    the following checks and corrections:
+    1. Ensures mass is non-negative (and bounded if specified)
+    2. Ensures inertia diagonal elements are non-negative (and bounded if specified)
+    3. Ensures inertia matrix satisfies triangle inequality (principal moments satisfy Ixx + Iyy >= Izz etc.)
+    4. Optionally balances inertia to satisfy the triangle inequality exactly
+
+    Args:
+        mass: The mass of the body
+        inertia: The 3x3 inertia tensor
+        balance_inertia: If True, adjust inertia to exactly satisfy triangle inequality (like MuJoCo's balanceinertia)
+        bound_mass: If specified, clamp mass to be at least this value
+        bound_inertia: If specified, clamp inertia diagonal elements to be at least this value
+        body_key: Optional key/name of the body for more informative warnings
+
+    Returns:
+        A tuple of (corrected_mass, corrected_inertia, was_corrected) where was_corrected
+        indicates if any corrections were made
+    """
+    was_corrected = False
+    corrected_mass = mass
+    inertia_array = np.array(inertia).reshape(3, 3)
+    corrected_inertia = inertia_array.copy()
+
+    # Format body identifier for warnings
+    body_id = f" for body '{body_key}'" if body_key else ""
+
+    # Check and correct mass
+    if mass < 0:
+        warnings.warn(f"Negative mass {mass} detected{body_id}, setting to 0", stacklevel=2)
+        corrected_mass = 0.0
+        was_corrected = True
+    elif bound_mass is not None and mass < bound_mass and mass > 0:
+        warnings.warn(f"Mass {mass} is below bound {bound_mass}{body_id}, clamping", stacklevel=2)
+        corrected_mass = bound_mass
+        was_corrected = True
+
+    # For zero mass, inertia should also be zero
+    if corrected_mass == 0.0:
+        if np.any(inertia_array != 0):
+            warnings.warn(f"Zero mass body{body_id} should have zero inertia, correcting", stacklevel=2)
+            corrected_inertia = np.zeros((3, 3))
+            was_corrected = True
+        return corrected_mass, wp.mat33(corrected_inertia), was_corrected
+
+    # Check that inertia matrix is symmetric
+    if not np.allclose(inertia_array, inertia_array.T):
+        warnings.warn(f"Inertia matrix{body_id} is not symmetric, making it symmetric", stacklevel=2)
+        corrected_inertia = (inertia_array + inertia_array.T) / 2
+        was_corrected = True
+
+    # Compute eigenvalues (principal moments) for validation
+    try:
+        eigenvalues = np.linalg.eigvals(corrected_inertia)
+
+        # Check for negative eigenvalues
+        if np.any(eigenvalues < 0):
+            warnings.warn(
+                f"Negative eigenvalues detected{body_id}: {eigenvalues}, making positive definite",
+                stacklevel=2,
+            )
+            # Make positive definite by adjusting eigenvalues
+            min_eig = np.min(eigenvalues)
+            adjustment = -min_eig + 1e-6
+            corrected_inertia += np.eye(3) * adjustment
+            eigenvalues += adjustment
+            was_corrected = True
+
+        # Apply inertia bounds to eigenvalues if specified
+        if bound_inertia is not None:
+            min_eig = np.min(eigenvalues)
+            if min_eig < bound_inertia:
+                warnings.warn(
+                    f"Minimum eigenvalue {min_eig} is below bound {bound_inertia}{body_id}, adjusting", stacklevel=2
+                )
+                adjustment = bound_inertia - min_eig
+                corrected_inertia += np.eye(3) * adjustment
+                eigenvalues += adjustment
+                was_corrected = True
+
+        # Sort eigenvalues to get principal moments
+        principal_moments = np.sort(eigenvalues)
+        I1, I2, I3 = principal_moments
+
+        # Check triangle inequality on principal moments
+        # For a physically valid inertia tensor: I1 + I2 >= I3 (with tolerance)
+        has_violations = I1 + I2 < I3 - 1e-10
+
+    except np.linalg.LinAlgError:
+        warnings.warn(f"Failed to compute eigenvalues for inertia tensor{body_id}, making it diagonal", stacklevel=2)
+        was_corrected = True
+        # Fallback: use diagonal elements
+        trace = np.trace(corrected_inertia)
+        if trace <= 0:
+            trace = 1e-6
+        corrected_inertia = np.eye(3) * (trace / 3.0)
+        has_violations = False
+        principal_moments = [trace / 3.0, trace / 3.0, trace / 3.0]
+
+    if has_violations:
+        warnings.warn(
+            f"Inertia tensor{body_id} violates triangle inequality with principal moments ({I1:.6f}, {I2:.6f}, {I3:.6f})",
+            stacklevel=2,
+        )
+
+        if balance_inertia:
+            # For non-diagonal matrices, we need to adjust while preserving the rotation
+            deficit = I3 - I1 - I2
+            if deficit > 0:
+                # Simple approach: add scalar to all eigenvalues to ensure validity
+                # This preserves eigenvectors exactly
+                # We need: (I1 + a) + (I2 + a) >= I3 + a
+                # Which simplifies to: I1 + I2 + a >= I3
+                # So: a >= I3 - I1 - I2 = deficit
+                adjustment = deficit + 1e-6
+
+                # Add scalar*I to shift all eigenvalues equally
+                corrected_inertia = corrected_inertia + np.eye(3) * adjustment
+                was_corrected = True
+
+                # Update principal moments
+                new_I1 = I1 + adjustment
+                new_I2 = I2 + adjustment
+                new_I3 = I3 + adjustment
+
+                warnings.warn(
+                    f"Balanced principal moments{body_id} from ({I1:.6f}, {I2:.6f}, {I3:.6f}) to "
+                    f"({new_I1:.6f}, {new_I2:.6f}, {new_I3:.6f})",
+                    stacklevel=2,
+                )
+
+    # Final check: ensure the corrected inertia matrix is positive definite
+    if has_violations and balance_inertia:
+        # Need to recompute after balancing since we modified the matrix
+        try:
+            eigenvalues = np.linalg.eigvals(corrected_inertia)
+        except np.linalg.LinAlgError:
+            warnings.warn(f"Failed to compute eigenvalues of inertia matrix{body_id}", stacklevel=2)
+            eigenvalues = np.array([0.0, 0.0, 0.0])
+
+    # Check final eigenvalues
+    if np.any(eigenvalues <= 0) or np.any(~np.isfinite(eigenvalues)):
+        warnings.warn(
+            f"Corrected inertia matrix{body_id} is not positive definite, this should not happen", stacklevel=2
+        )
+        # As a last resort, make it positive definite by adding a small value to diagonal
+        min_eigenvalue = np.min(eigenvalues[np.isfinite(eigenvalues)]) if np.any(np.isfinite(eigenvalues)) else -1e-6
+        epsilon = abs(min_eigenvalue) + 1e-6
+        corrected_inertia[0, 0] += epsilon
+        corrected_inertia[1, 1] += epsilon
+        corrected_inertia[2, 2] += epsilon
+        was_corrected = True
+
+    return corrected_mass, wp.mat33(corrected_inertia), was_corrected
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def validate_and_correct_inertia_kernel(
+    body_mass: wp.array(dtype=wp.float32),
+    body_inertia: wp.array(dtype=wp.mat33),
+    body_inv_mass: wp.array(dtype=wp.float32),
+    body_inv_inertia: wp.array(dtype=wp.mat33),
+    balance_inertia: wp.bool,
+    bound_mass: wp.float32,
+    bound_inertia: wp.float32,
+    correction_flags: wp.array(dtype=wp.bool),  # Output: True if corrected, False otherwise
+):
+    """Warp kernel for parallel inertia validation and correction.
+
+    This kernel performs basic validation and correction but doesn't support:
+    - Warning messages (handled by caller)
+    - Complex iterative balancing (falls back to simple correction)
+    """
+    tid = wp.tid()
+
+    mass = body_mass[tid]
+    inertia = body_inertia[tid]
+    was_corrected = False
+
+    # Check for negative mass
+    if mass < 0.0:
+        mass = 0.0
+        was_corrected = True
+
+    # Apply mass bound
+    if bound_mass > 0.0 and mass < bound_mass:
+        mass = bound_mass
+        was_corrected = True
+
+    # For zero mass, inertia should be zero
+    if mass == 0.0:
+        inertia = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        was_corrected = True
+    else:
+        # Use eigendecomposition for proper validation
+        eigvecs, eigvals = wp.eig3(inertia)
+
+        # Sort eigenvalues to get principal moments (I1 <= I2 <= I3)
+        I1, I2, I3 = eigvals[0], eigvals[1], eigvals[2]
+        if I1 > I2:
+            I1, I2 = I2, I1
+        if I2 > I3:
+            I2, I3 = I3, I2
+            if I1 > I2:
+                I1, I2 = I2, I1
+
+        # Check for negative eigenvalues
+        if I1 < 0.0:
+            adjustment = -I1 + 1e-6
+            # Add scalar to all eigenvalues
+            I1 += adjustment
+            I2 += adjustment
+            I3 += adjustment
+            inertia = inertia + wp.mat33(adjustment, 0.0, 0.0, 0.0, adjustment, 0.0, 0.0, 0.0, adjustment)
+            was_corrected = True
+
+        # Apply eigenvalue bounds
+        if bound_inertia > 0.0 and I1 < bound_inertia:
+            adjustment = bound_inertia - I1
+            I1 += adjustment
+            I2 += adjustment
+            I3 += adjustment
+            inertia = inertia + wp.mat33(adjustment, 0.0, 0.0, 0.0, adjustment, 0.0, 0.0, 0.0, adjustment)
+            was_corrected = True
+
+        # Check triangle inequality: I1 + I2 >= I3 (with tolerance)
+        # Use larger tolerance for float32 precision
+        if balance_inertia and (I1 + I2 < I3 - 1e-6):
+            deficit = I3 - I1 - I2
+            adjustment = deficit + 1e-6
+            # Add scalar*I to fix triangle inequality
+            inertia = inertia + wp.mat33(adjustment, 0.0, 0.0, 0.0, adjustment, 0.0, 0.0, 0.0, adjustment)
+            was_corrected = True
+
+    # Write back corrected values
+    body_mass[tid] = mass
+    body_inertia[tid] = inertia
+
+    # Update inverse mass
+    if mass > 0.0:
+        body_inv_mass[tid] = 1.0 / mass
+    else:
+        body_inv_mass[tid] = 0.0
+
+    # Update inverse inertia
+    if mass > 0.0:
+        body_inv_inertia[tid] = wp.inverse(inertia)
+    else:
+        body_inv_inertia[tid] = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    correction_flags[tid] = was_corrected
