@@ -34,9 +34,9 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 import newton.utils
-from newton.sim import Model, ModelBuilder, State, eval_fk
-from newton.solvers import FeatherstoneSolver, VBDSolver
-from newton.solvers.featherstone.kernels import transform_twist
+from newton import Model, ModelBuilder, State, eval_fk
+from newton.solvers import SolverFeatherstone, SolverVBD
+from newton.utils import transform_twist
 
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
@@ -274,16 +274,16 @@ class Example:
         self.sim_time = 0.0
 
         # initialize robot solver
-        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
+        self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.num_substeps)
         self.set_up_control()
 
-        self.cloth_solver: VBDSolver | None = None
+        self.cloth_solver: SolverVBD | None = None
         if self.add_cloth:
             # initialize cloth solver
-            #   set edge rest angle to zero to disable bending, this is currently a workaround to make VBDSolver stable
-            #   TODO: fix VBDSolver's bending issue
+            #   set edge rest angle to zero to disable bending, this is currently a workaround to make SolverVBD stable
+            #   TODO: fix SolverVBD's bending issue
             self.model.edge_rest_angle.zero_()
-            self.cloth_solver = VBDSolver(
+            self.cloth_solver = SolverVBD(
                 self.model,
                 iterations=self.iterations,
                 self_contact_radius=self.self_contact_radius,
@@ -358,10 +358,10 @@ class Example:
             self.cuda_graph = capture.graph
 
     def create_articulation(self, builder):
-        asset_path = newton.utils.download_asset("franka_description")
+        asset_path = newton.utils.download_asset("franka_emika_panda")
 
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(

@@ -47,101 +47,7 @@ import trimesh
 import open3d as o3d
 
 import torch
-class ActionPrimitives:
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # arbitrary for now
-        self.init_picker_q = torch.tensor([0.0, 30.0 - 10.0, 45.0], dtype=torch.float32) #its actually necessary to include a default positon that it ends too. Not super necessary but follows the same thing done in cloth_funnel video demos
-        
-        self.lift_height = 24.0 - 10.0  # cm, height to lift the cloth during pick and place
-        # hmm could take some experimenting but not a big deal
 
-        # timesteps for each stage of pick and place primitive
-        self.pick_and_place_steps = [
-            80,  # prepick (like posiiton above)
-            100,   # pick
-            80,   # pick
-            100,   # prepick
-            # 75,  # pre-preplace
-            150,  #  place/preplace
-            # 15,   #preplace
-            15,   # place/preplace
-            # 20,   # preplace
-            50,   # init
-        ]
-    
-    def pick_and_place_primitive(self, p1, p2, prepick_lift_height):
-        pick_pos = torch.tensor(p1, dtype=torch.float32) 
-        place_pos = torch.tensor(p2, dtype=torch.float32)  
-
-        acts_primitives = pick_and_place_primitive(
-            pick_pos,
-            place_pos,
-            self.init_picker_q,
-            prepick_lift_height,
-        )
-
-        stage_steps = self.pick_and_place_steps
-
-        assert len(acts_primitives) == len(stage_steps)
-
-        return acts_primitives, stage_steps
-    
-@torch.jit.script
-def pick_and_place_primitive(
-    pick_pos,
-    place_pos,
-    init_pos,
-    prepick_lift_height: float
-):
-    #first lets not do batch or num of pick/place yet
-    # B = pick_pos.shape[0] #batch size is just 1 
-    # N = pick_pos.shape[1] #num of pick/place is still just 1 for us
-    device = pick_pos.device
-
-    # binary whether to open or close the gripper
-    acts_attach_unpick = torch.tensor([-1.0])
-    acts_attach_pick = torch.tensor([1.0])
-
-    #torch.jit.script
-    lift_tensor = torch.tensor([prepick_lift_height], dtype=torch.float32)
-
-    prepick_pos = torch.tensor([
-        float(pick_pos[0].item()),
-        prepick_lift_height,
-        float(pick_pos[2].item()),
-    ])
-    
-    preplace_pos = torch.tensor([
-        float(place_pos[0].item()),
-        prepick_lift_height/5,
-        float(place_pos[2].item()),
-    ])
-
-    # Create action sequence (each action is (4, ): [x, y, z, gripper])
-
-    #original movement is prepick -> pick -> prepick -> preplace -> place -> preplace
-    #its better to duplicate steps to allow time for grippper to open/close
-    # last step allows cloth to settle
-    acts_pick_and_place = [
-        torch.cat((prepick_pos, acts_attach_unpick), dim=-1), #prepick, gripper open
-        torch.cat([pick_pos, acts_attach_unpick], dim=0), #pick gripper open
-        torch.cat([pick_pos, acts_attach_pick], dim=0), #pick gripper close
-        torch.cat([prepick_pos, acts_attach_pick], dim=0), #prepick gripper close
-        # torch.cat([preplace_pos, acts_attach_pick], dim=0), #preplacee gripper close
-        torch.cat([preplace_pos, acts_attach_pick], dim=0), #place/preplace  gripper close
-        torch.cat([preplace_pos, acts_attach_unpick], dim=0), #place/preplace gripper open
-        # torch.cat([preplace_pos, acts_attach_unpick], dim=0), #preplace grippper open
-        torch.cat([init_pos, acts_attach_unpick], dim=0), #init pos gripper open
-    ]
-    return acts_pick_and_place
-
-    #         [3, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
-    #         [2, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-    #         [2, 0.26, 0.16, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-    #         [2, 0.12, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-    #         [3, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
-    #         [1, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
     """Check if two vec3 are close to each other within a tolerance"""
@@ -170,18 +76,26 @@ def vec_rotation(x: float, y: float, z: float) -> wp.transform:
         return wp.quat_from_axis_angle(axis, angle)
 
 
-def combined_rotation():
-
+def combined_rotation(z_rotation_angle=0.0):
+    # Original downward and Y rotations
     downward_quat = vec_rotation(0.0, -1.0, 0.0)
+    y_rotation_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -math.pi/4)
+
+    z_rotation_quat = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), z_rotation_angle)
+
+    # Combine all rotations: apply in order
+    combined_quat = z_rotation_quat * y_rotation_quat * downward_quat
+
+
+    # downward_quat = vec_rotation(0.0, -1.0, 0.0)
     
-    # Second: 90° clockwise around Y-axis
-    y_rotation_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -math.pi/4)  # negative for clockwise
+    # # Second: 90° clockwise around Y-axis
+    # y_rotation_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -math.pi/4)  # negative for clockwise
     
     # Combine: apply downward first, then Y rotation
-    combined_quat = y_rotation_quat * downward_quat
+    # combined_quat = y_rotation_quat * downward_quat
     
     return combined_quat
-
 
 @wp.kernel
 def compute_ee_delta(
@@ -291,6 +205,100 @@ def compute_body_jacobian(
         tape.zero()
     return J.astype(np.float32)
 
+class ActionPrimitives:
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # arbitrary for now
+        self.init_picker_q = torch.tensor([0.0, 30.0 - 10.0, 45.0], dtype=torch.float32) #its actually necessary to include a default positon that it ends too. Not super necessary but follows the same thing done in cloth_funnel video demos
+        
+        self.lift_height = 25.0 - 10.0  # cm, height to lift the cloth during pick and place
+        # hmm could take some experimenting but not a big deal
+
+        # timesteps for each stage of pick and place primitive
+        self.pick_and_place_steps = [
+            80,  # prepick (like posiiton above)
+            120,   # pick
+            80,   # pick
+            150,   # prepick
+            150,  #  place/preplace
+            40,   # place/preplace
+            100,   # init
+        ]
+    
+    def pick_and_place_primitive(self, p1, p2, prepick_lift_height):
+        pick_pos = torch.tensor(p1, dtype=torch.float32) 
+        place_pos = torch.tensor(p2, dtype=torch.float32)  
+
+        acts_primitives = pick_and_place_primitive(
+            pick_pos,
+            place_pos,
+            self.init_picker_q,
+            prepick_lift_height,
+        )
+
+        stage_steps = self.pick_and_place_steps
+
+        assert len(acts_primitives) == len(stage_steps)
+
+        return acts_primitives, stage_steps
+    
+# @torch.jit.script
+def pick_and_place_primitive(
+    pick_pos,
+    place_pos,
+    init_pos,
+    prepick_lift_height: float
+):
+    #first lets not do batch or num of pick/place yet
+    # B = pick_pos.shape[0] #batch size is just 1 
+    # N = pick_pos.shape[1] #num of pick/place is still just 1 for us
+    device = pick_pos.device
+
+    # binary whether to open or close the gripper
+    acts_attach_unpick = torch.tensor([-1.0])
+    acts_attach_pick = torch.tensor([1.0])
+
+    #torch.jit.script
+    lift_tensor = torch.tensor([prepick_lift_height], dtype=torch.float32)
+
+    prepick_pos = torch.tensor([
+        float(pick_pos[0].item()),
+        prepick_lift_height,
+        float(pick_pos[2].item()),
+    ])
+    
+    preplace_pos = torch.tensor([
+        float(place_pos[0].item()),
+        prepick_lift_height/5,
+        float(place_pos[2].item()),
+    ])
+
+    # Create action sequence (each action is (4, ): [x, y, z, gripper])
+
+    #original movement is prepick -> pick -> prepick -> preplace -> place -> preplace
+    #its better to duplicate steps to allow time for grippper to open/close
+    # last step allows cloth to settle
+
+    x_gripper_flat = torch.tensor([0.0])
+    x_gripper_release = torch.tensor([-math.pi/4]) 
+
+    acts_pick_and_place = [
+        torch.cat([prepick_pos, x_gripper_flat, acts_attach_unpick], dim=0), #prepick, gripper open
+        torch.cat([pick_pos, x_gripper_flat, acts_attach_unpick], dim=0), #pick gripper open
+        torch.cat([pick_pos, x_gripper_flat, acts_attach_pick], dim=0), #pick gripper close
+        torch.cat([prepick_pos, x_gripper_flat, acts_attach_pick], dim=0), #prepick gripper close
+        torch.cat([preplace_pos, x_gripper_release, acts_attach_pick], dim=0), #preplace  gripper close
+        torch.cat([preplace_pos, x_gripper_release, acts_attach_unpick], dim=0), #preplace gripper open
+        torch.cat([init_pos, x_gripper_flat, acts_attach_unpick], dim=0), #init pos gripper open
+    ]
+    return acts_pick_and_place
+
+    #         [3, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
+    #         [2, 0.31, 0.12, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [2, 0.26, 0.16, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [2, 0.12, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [3, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_close_activation_val],
+    #         [1, -0.06, 0.21, 0.60, *vec_rotation(0.0, -1.0, 0.0), clamp_open_activation_val],
 
 class Example:
     def __init__(
@@ -321,7 +329,7 @@ class Example:
 
         #   contact
         #       body-cloth contact
-        self.cloth_particle_radius = 1.5 # 0.8
+        self.cloth_particle_radius = 0.75
         self.cloth_body_contact_margin = 1.0
         #       self-contact
         self.self_contact_radius = 0.2
@@ -331,8 +339,14 @@ class Example:
         self.soft_contact_kd = 2e-3
 
         self.robot_friction = 1.0
-        self.table_friction = 0.5
+        self.table_friction = 0.6 # 0.5
         self.self_contact_friction = 0.25 
+
+        #example_cloth parameters
+        # tri_ke=1e4,
+        # tri_ka=1e4,
+        # tri_kd=1e-5,
+        # edge_ke=100,
 
         #   elasticity 
         self.tri_ke = 1e3
@@ -375,11 +389,14 @@ class Example:
 
         # add the T-shirt
 
-        (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_processed.obj"))
+        (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("rand_0DGH540E96_sim.ply"))
+        # (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_simplified.obj"))
+       
+        # (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_processed.obj2"))
         # (mesh_points, mesh_indices ) = newton.geometry.utils.remesh(mesh_points, mesh_indices) 
         vertices = [wp.vec3(v) for v in mesh_points]
 
-        print(len(mesh_points))
+        # print(len(mesh_points))
 
 
         # for .usd files using Usd
@@ -390,6 +407,9 @@ class Example:
         # mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
         # vertices = [wp.vec3(v) for v in mesh_points]
 
+        self.is_right_arm_folded = False 
+        self.is_left_arm_folded = False
+
         if self.add_cloth:
             self.builder.add_cloth_mesh(
                 vertices=vertices,
@@ -399,8 +419,8 @@ class Example:
                 # pos=wp.vec3(0.0, 18.0 + self.transform_down, -70.0),
                 pos=wp.vec3(0.0, 9.0 + self.transform_down, 35.0),
                 vel=wp.vec3(0.0, 0.0, 0.0),
-                density=0.02,
-                scale=110.0,
+                density=0.01,
+                scale=1.0,
                 tri_ke=self.tri_ke,
                 tri_ka=self.tri_ka,
                 tri_kd=self.tri_kd,
@@ -460,7 +480,7 @@ class Example:
             # 'top_left': (26, 10, 54),
             'top_right': (-33, 0.7, 61),
             # 'top_right': (-26, 10, 55),
-            'left_shoulder': (11.6, 0.7, 64),
+            'left_shoulder': (12, 0.7, 64),
             'right_shoulder': (-12, 0.7, 64),
             'bottom_left': (12, 0.7, 39),
             'bottom_right': (-10, 0.7, 39),
@@ -498,7 +518,7 @@ class Example:
                 model=self.model,
                 scaling=0.05, #0.05 originally
                 show_joints=False,
-                show_particles=False,
+                show_particles=True,
                 # near_plane=0.01,
                 # far_plane=100.0,
                 # enable_backface_culling=False,
@@ -617,6 +637,11 @@ class Example:
     def create_articulation(self, builder):
         asset_path = newton.utils.download_asset("franka_description")
 
+        shape_cfg = ModelBuilder.ShapeConfig()
+        shape_cfg.mu = self.robot_friction
+
+        builder.default_shape_cfg = ModelBuilder.ShapeConfig()
+
         #Robot 1 (Right robot) - joints 0-8
         newton.utils.parse_urdf(
             str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
@@ -676,24 +701,15 @@ class Example:
           2.0707765,
            2.073893,
 
-           -0.18053661,
-         -0.8374746,  
+           0.153661,
+         -0.7374746,  
           0.05536749, 
           -2.7866921,   
           0.03760305, 
           2.5249953, 
           3.31684303,  
           2.0707765,
-           2.073893,
-        # -0.57570827,
-        #  -0.41768748,
-        #    0.5946156,
-        # -2.2932317,
-        #  -0.79767406,
-        #    2.6815796,
-        #     1.8319724,
-        # 2.0730586,
-        #    2.075042 
+           2.073893, 
         ]
 
         self.robot2_joint_start = self.robot1_joint_count  # Should be 9
@@ -806,13 +822,18 @@ class Example:
 
                 stage_times = [math.ceil(3.0 * step * self.frame_dt) for step in stage_steps]
                 waypoint_pos = acts_primitives[:,:3]
-                gripper_pos = [self.clamp_close_activation_val if binary > 0 else self.clamp_open_activation_val for binary in acts_primitives[:, 3:]]
+
+                print(acts_primitives[0])
+                gripper_transform = [combined_rotation(rot.item()) for rot in acts_primitives[:, 3:4]]
+                # print(gripper_transform[0])
+
+                gripper_pos = [self.clamp_close_activation_val if binary > 0 else self.clamp_open_activation_val for binary in acts_primitives[:, 4:]]
 
                 # ok, so no need for any tensor stuff
                 action_primitive_robot_poses = [] 
                 for i in range(len(acts_primitives)):
                     # translation_duration, gripper transform (3D position, 4D quaternion), gripper open or closed val
-                    action_primitive_robot_poses.append([stage_times[i], *waypoint_pos[i], *(combined_rotation()), gripper_pos[i] ])
+                    action_primitive_robot_poses.append([stage_times[i], *waypoint_pos[i], *gripper_transform[i], gripper_pos[i]])
 
                 #execute actions based on right or left side 
                 if "right" in action_string.casefold():
@@ -834,6 +855,14 @@ class Example:
         robot1_last_time = self.robot1_key_poses_time[-1] if len(self.robot1_key_poses_time) > 0 else None
         robot2_last_time = self.robot2_key_poses_time[-1] if len(self.robot2_key_poses_time) > 0 else None
 
+        current_cloth_keypoints = self.get_current_keypoint_positions()
+        for key,item in current_cloth_keypoints.items():
+            current_cloth_keypoints[key][1] -= 0.9 #move down slightly
+            if ("shoulder" in key):
+               current_cloth_keypoints[key][1] -= 0.3 #move even more 
+        
+        self.check_folded_arms(current_cloth_keypoints)
+
         if robot1_last_time is None:
             print("Right Robot: No more Actions to Execute! Generate More ")
             # zero_velocities = np.zeros(self.model.joint_dof_count, dtype=np.float32)
@@ -846,7 +875,7 @@ class Example:
             return
 
         self.robot1_target = self.robot1_targets[robot1_current_interval]
-        print("Right Robot Moving")
+        # print("Right Robot Moving")
 
         if robot2_last_time is None:
             print("Left Robot: No more Actions to Execute! Generate More ")
@@ -858,7 +887,7 @@ class Example:
             return
 
         self.robot2_target = self.robot2_targets[robot2_current_interval]
-        print("left Robot Moving")
+        # print("left Robot Moving")
 
 
     def generate_control_joint_qd(
@@ -867,7 +896,7 @@ class Example:
     ):
         """Gererate control joint velocities for both robots simultaneously based on the current state and target pose. """
 
-        self.generate_action_sequence()
+        # self.generate_action_sequence())
         self.generate_action_target()
 
         #delta pose for robot 1 based on our target and end effector transform
@@ -982,14 +1011,14 @@ class Example:
 
         full_delta_q[9:18] = delta_q_robot2
         
-        self.robot_target_joint_qd.assign(full_delta_q)
+        self.robot_target_joint_qd.assign(0.6 * full_delta_q)
 
 
     def step(self): 
         # okay so we need to wait for the cloth to fall down, before we use the state machine
         if (self.cur_frame > 49):
             self.generate_control_joint_qd(self.state_0) #originally we input a sequence of waypoints, but now we need to generate control dynamically
-            print(f"cur_frame: {self.builder.joint_q}, {self.state_0.joint_q}")        
+            # print(f"cur_frame: {self.builder.joint_q}, {self.state_0.joint_q}")        
 
         if self.use_cuda_graph:
             wp.capture_launch(self.cuda_graph)
@@ -1050,7 +1079,7 @@ class Example:
             #     print(f"Saving USD stage... {frame_idx}")
             #     self.renderer.save()
     
-    def state_machine(self, keypoint_positions):
+    def check_folded_arms(self, keypoint_positions):
         top_midpoint = (keypoint_positions['top_right'] + keypoint_positions['top_left'])/2
         bottom_midpoint = (keypoint_positions['bottom_right'] + keypoint_positions['bottom_left'])/2
 
@@ -1102,17 +1131,34 @@ class Example:
         print(f"Cross Product Right Arm: X:{np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[0]:.2f} Y: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1]:.2f} Z: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[2]:.2f}")
 
         print(f"Cross Product Left Arm: X:{np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[0]:2f} Y: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1]:.2f} Z: {np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[2]:.2f}")
-        
-        is_right_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1] > 0
-        is_left_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1] < 0
+
+    
+        if not self.is_right_arm_folded: 
+            self.is_right_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1] > 0
+
+            if (self.is_right_arm_folded):
+                print(f"\033[91m Right Arm is Folded \033[0m")
+
+        if not self.is_left_arm_folded:
+            self.is_left_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1] < 0
+            
+            if (self.is_left_arm_folded):
+                print(f"\033[91m Left Arm is Folded \033[0m")
+
+        return top_midpoint, bottom_midpoint, right_arm_place_point, left_arm_place_point, right_should_arm_double_fold, left_should_arm_double_fold
+
         #If the right arm is really on the right
+
+    
+    def state_machine(self, keypoint_positions):
+        top_midpoint, bottom_midpoint, right_arm_place_point, left_arm_place_point, right_should_arm_double_fold, left_should_arm_double_fold = self.check_folded_arms(keypoint_positions)
         
         action = []
 
         # is_right_arm_folded = True
         # is_left_arm_folded = True
-        
-        if not is_right_arm_folded and not is_left_arm_folded:
+
+        if not self.is_right_arm_folded and not self.is_left_arm_folded:
              return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
                 keypoint_positions['top_right'], right_arm_place_point, 24.0 - 10.0
             )], 
@@ -1120,17 +1166,17 @@ class Example:
                 keypoint_positions['top_left'], left_arm_place_point, 24.0 - 10.0
             )
             ]}
-        if not is_right_arm_folded:
+        if not self.is_right_arm_folded:
             # return [{"pick":keypoint_positions['top_right'], "place":right_arm_place_point}]
             return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
                 keypoint_positions['top_right'], right_arm_place_point, 24.0 - 10.0
             )]}
-        elif not is_left_arm_folded:
+        elif not self.is_left_arm_folded:
             #  return [{"pick":keypoint_positions['top_left'], "place":left_arm_place_point}]
             return {"Fold Left Arm": [self.action_primitive_maker.pick_and_place_primitive(
                 keypoint_positions['top_left'], left_arm_place_point, 24.0 - 10.0
             )]}
-        elif is_right_arm_folded and is_left_arm_folded:
+        elif self.is_right_arm_folded and self.is_left_arm_folded:
             # return [{"pick":keypoint_positions['bottom_left'], "place":left_should_arm_double_fold},
             #           {"pick":keypoint_positions['bottom_right'], "place":right_should_arm_double_fold}]
 
@@ -1138,9 +1184,9 @@ class Example:
             #       {"place":keypoint_positions['bottom_right'], "pick":keypoint_positions['right_shoulder']}]
 
             return { "Fold Cloth Top to Bottom: Left side": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['left_shoulder'], keypoint_positions['bottom_left'], 25.0 - 10.0
+                keypoint_positions['left_shoulder'], keypoint_positions['bottom_left'], 35.0 - 10.0
             )], "Fold Cloth Top to Bottom: Right side": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['right_shoulder'], keypoint_positions['bottom_right'], 25.0 - 10.0
+                keypoint_positions['right_shoulder'], keypoint_positions['bottom_right'], 35.0 - 10.0
             )]}
 
         print("State machine did not find any actions to generate, heuristic is not tuned ")

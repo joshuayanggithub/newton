@@ -19,7 +19,7 @@
 # Shows how to control Anymal C with a policy pretrained in physx.
 #
 # Example usage:
-# uv run --extra cu12 newton/examples/example_anymal_c_walk_physx_policy.py
+# uv run --extra examples --extra torch-cu12 newton/examples/example_anymal_c_walk_physx_policy.py
 #
 ###########################################################################
 
@@ -30,7 +30,7 @@ wp.config.enable_backward = False
 
 import newton
 import newton.utils
-from newton.sim import State
+from newton import State
 
 lab_to_mujoco = [9, 3, 6, 0, 10, 4, 7, 1, 11, 5, 8, 2]
 mujoco_to_lab = [3, 7, 11, 1, 5, 9, 2, 6, 10, 0, 4, 8]
@@ -90,7 +90,7 @@ class Example:
         builder.default_shape_cfg.mu = 0.75
 
         if stage_path is None:
-            asset_path = newton.utils.download_asset("anymal_c_simple_description")
+            asset_path = newton.utils.download_asset("anybotics_anymal_c")
             stage_path = str(asset_path / "urdf" / "anymal.urdf")
         newton.utils.parse_urdf(
             stage_path,
@@ -135,22 +135,22 @@ class Example:
             -0.8,
         ]
         for i in range(len(builder.joint_dof_mode)):
-            builder.joint_dof_mode[i] = newton.JOINT_MODE_TARGET_POSITION
+            builder.joint_dof_mode[i] = newton.JointMode.TARGET_POSITION
 
         for i in range(len(builder.joint_target_ke)):
             builder.joint_target_ke[i] = 150
             builder.joint_target_kd[i] = 5
 
         self.model = builder.finalize()
-        self.solver = newton.solvers.MuJoCoSolver(self.model)
+        self.solver = newton.solvers.SolverMuJoCo(self.model)
 
-        self.renderer = None if headless else newton.utils.SimRendererOpenGL(self.model, stage_path)
+        self.renderer = None if headless else newton.viewer.RendererOpenGL(self.model, stage_path)
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
         self.contacts = self.model.collide(self.state_0, rigid_contact_margin=0.1)
-        newton.sim.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
+        newton.eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
 
         # Pre-compute tensors that don't change during simulation
         self.lab_to_mujoco_indices = torch.tensor(
@@ -235,8 +235,8 @@ if __name__ == "__main__":
         example = Example(stage_path=args.stage_path, headless=args.headless)
 
         # Download the policy from the newton-assets repository
-        policy_asset_path = newton.utils.download_asset("anymal_c_policies")
-        policy_path = str(policy_asset_path / "anymal_walking_policy_physx.pt")
+        policy_asset_path = newton.utils.download_asset("anybotics_anymal_c")
+        policy_path = str(policy_asset_path / "rl_policies" / "anymal_walking_policy_physx.pt")
 
         example.policy = torch.jit.load(policy_path, map_location=example.torch_device)
         example.joint_pos_initial = torch.tensor(

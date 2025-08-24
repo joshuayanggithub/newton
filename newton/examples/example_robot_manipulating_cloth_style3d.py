@@ -33,17 +33,10 @@ from pxr import Usd, UsdGeom
 
 import newton
 import newton.examples
-import newton.geometry.kernels
-import newton.sim.articulation
-import newton.solvers.euler.kernels
-import newton.solvers.vbd.solver_vbd
 import newton.utils
-from newton.sim import Model, ModelBuilder, State, eval_fk, Style3DModelBuilder
-from newton.solvers import FeatherstoneSolver, VBDSolver, Style3DSolver, SemiImplicitSolver, XPBDSolver
+from newton.sim import Model, ModelBuilder, Style3DModel, Style3DModelBuilder, State, eval_fk
+from newton.solvers import FeatherstoneSolver, Style3DSolver
 from newton.solvers.featherstone.kernels import transform_twist
-
-
-from newton.geometry import PARTICLE_FLAG_ACTIVE, Mesh
 
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
@@ -146,12 +139,7 @@ def compute_body_jacobian(
     body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
     tape = wp.Tape()
     with tape:
-        eval_fk(
-            model,
-            joint_q,
-            joint_qd,
-            out_state,
-        )
+        eval_fk(model, joint_q, joint_qd, out_state)
         wp.launch(compute_body_out, 1, inputs=[out_state.body_qd if velocity else out_state.body_q], outputs=[body_out])
 
     def onehot(i):
@@ -170,41 +158,42 @@ def compute_body_jacobian(
 class Example:
     def __init__(
         self,
-        stage_path: str | None = "example_robot_manipulating_cloth.usd",
+        stage_path: str | None = "example_robot_manipulating_cloth_style3d.usd",
         num_frames: int | None = None,
     ):
         self.stage_path = stage_path
 
-        # self.device = wp.get_device()
         self.cuda_graph = None
-        # self.use_cuda_graph = wp.get_device().is_cuda
-        self.use_cuda_graph = False
+        self.use_cuda_graph = wp.get_device().is_cuda
         self.add_cloth = True
         self.add_robot = True
 
         # parameters
         #   simulation
-        self.num_substeps = 30 #15
-        self.iterations = 5
+        self.num_substeps = 2
+        self.iterations = 20
         self.fps = 60
         self.frame_dt = 1 / self.fps
         self.sim_dt = self.frame_dt / self.num_substeps
         self.up_axis = "Y"
 
+
+
         #   contact
         #       body-cloth contact
-        self.cloth_particle_radius = 0.8
-        self.cloth_body_contact_margin = 1.0
-        #       self-contact
-        self.self_contact_radius = 0.2
-        self.self_contact_margin = 0.2
-
-        self.soft_contact_ke = 1e4
-        self.soft_contact_kd = 2e-3
+        # self.cloth_particle_radius = 0.8
+        # self.cloth_body_contact_margin = 1.0
+        # #       self-contact
+        # self.self_contact_radius = 0.2
+        # self.self_contact_margin = 0.2
+        
+        self.soft_contact_ke = 1.0e1
+        self.soft_contact_kd = 1.0e-6
+        self.soft_contact_mu = 0.2
 
         self.robot_friction = 1.0
         self.table_friction = 0.5
-        self.self_contact_friction = 0.25
+        self.self_contact_friction = 0.2
 
         #   elasticity
         self.tri_ke = 1e3
@@ -216,11 +205,11 @@ class Example:
 
         self.gravity = -1000.0  # cm/s^2
 
-        self.builder = Style3DModelBuilder(up_axis=self.up_axis, gravity=self.gravity)
+        self.builder = newton.sim.Style3DModelBuilder(up_axis=newton.Axis.Y)
         self.soft_contact_max = 1000000
 
         if self.add_robot:
-            articulation_builder = Style3DModelBuilder(up_axis=self.up_axis, gravity=self.gravity)
+            articulation_builder = newton.sim.Style3DModelBuilder(up_axis=self.up_axis)
             self.create_articulation(articulation_builder)
 
             xform = wp.transform(wp.vec3(0), wp.quat_identity())
@@ -229,93 +218,69 @@ class Example:
             self.dof_q_per_env = articulation_builder.joint_coord_count
             self.dof_qd_per_env = articulation_builder.joint_dof_count
 
-        # add a table
-        self.builder.add_shape_box(-1, wp.transform(wp.vec3(0, 0, 50), wp.quat_identity()), hx=40, hy=10, hz=40)
-        
-        usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
-        usd_geom_garment = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
-        mesh_points = np.array(usd_geom_garment.GetPointsAttr().Get())
-        mesh_indices = np.array(usd_geom_garment.GetFaceVertexIndicesAttr().Get())
-        vertices = [wp.vec3(v) for v in mesh_points]
-
-        #example_cloth_style3d cloth
-        # add the T-shirt
-
-        # asset_path = newton.utils.download_asset("style3d_description")
-
-        # garment_usd_name = "Women_Sweatshirt"
-        # usd_stage = Usd.Stage.Open(str(asset_path / "garments" / (garment_usd_name + ".usd")))
-        # usd_geom_garment = UsdGeom.Mesh(usd_stage.GetPrimAtPath(str("/Root/" + garment_usd_name + "/Root_Garment")))
-
-        # garment_prim = UsdGeom.PrimvarsAPI(usd_geom_garment.GetPrim()).GetPrimvar("st")
-        # garment_mesh_indices = np.array(usd_geom_garment.GetFaceVertexIndicesAttr().Get())
-        # garment_mesh_points = np.array(usd_geom_garment.GetPointsAttr().Get())
-        # garment_mesh_uv_indices = np.array(garment_prim.GetIndices())
-        # garment_mesh_uv = np.array(garment_prim.Get()) * 1e-3
-
-        # # Avatar
-        # usd_stage = Usd.Stage.Open(str(asset_path / "avatars" / "Female.usd"))
-        # usd_geom_avatar = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/Root/Female/Root_SkinnedMesh_Avatar_0_Sub_2"))
-        # avatar_mesh_indices = np.array(usd_geom_avatar.GetFaceVertexIndicesAttr().Get())
-        # avatar_mesh_points = np.array(usd_geom_avatar.GetPointsAttr().Get())
-
 
         if self.add_cloth:
-            # self.builder.add_aniso_cloth_mesh(
-            #     pos=wp.vec3(0.0, 50.0, 50.0),
-            #     rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), np.pi / 2),
-            #     vel=wp.vec3(0.0, 0.0, 0.0),
-            #     tri_aniso_ke=wp.vec3(1.0e2, 1.0e2, 1.0e1),
-            #     edge_aniso_ke=wp.vec3(2.0e-5, 1.0e-5, 5.0e-6),
-            #     panel_verts=garment_mesh_uv.tolist(),
-            #     panel_indices=garment_mesh_uv_indices.tolist(),
-            #     vertices=garment_mesh_points.tolist(),
-            #     indices=garment_mesh_indices.tolist(),
-            #     density=0.3,
-            #     scale=500.0,
-            #     particle_radius=self.cloth_particle_radius
-            # )
-            # self.builder.add_shape_mesh(
-            #     body=self.builder.add_body(),
-            #     mesh=Mesh(avatar_mesh_points, avatar_mesh_indices),
-            # )
+            asset_path = newton.utils.download_asset("style3d_description")
 
-            grid_dim = 30
+            # garment_usd_name = "Women_Skirt"
+            # garment_usd_name = "Female_T_Shirt"
+            garment_usd_name = "Women_Sweatshirt"
+            usd_stage = Usd.Stage.Open(str(asset_path / "garments" / (garment_usd_name + ".usd")))
+            usd_geom_garment = UsdGeom.Mesh(usd_stage.GetPrimAtPath(str("/Root/" + garment_usd_name + "/Root_Garment")))
 
-            self.builder.add_aniso_cloth_grid(
-                pos=wp.vec3(0.0, 80.0, 0.0),
-                rot=wp.quat_identity(),
-                dim_x=grid_dim,
-                dim_y=grid_dim,
-                cell_x=2.0,
-                cell_y=2.0,
+            garment_prim = UsdGeom.PrimvarsAPI(usd_geom_garment.GetPrim()).GetPrimvar("st")
+            garment_mesh_indices = np.array(usd_geom_garment.GetFaceVertexIndicesAttr().Get())
+            garment_mesh_points = np.array(usd_geom_garment.GetPointsAttr().Get())
+            garment_mesh_uv_indices = np.array(garment_prim.GetIndices())
+            garment_mesh_uv = np.array(garment_prim.Get()) * 1e-3
+
+            # Manual scaling instead of using scale parameter
+            scale_factor = 30.0
+            
+            # # Scale the mesh vertices
+            garment_mesh_points_scaled = garment_mesh_points * scale_factor
+            
+            # # Scale the UV coordinates as well
+            garment_mesh_uv_scaled = garment_mesh_uv * scale_factor
+            
+            # # Move the garment to a better starting position
+            # # garment_mesh_points_scaled[:, 1] += 100.0  # Move up 1m (100cm)
+
+            # # Scale particle radius accordingly
+            scaled_particle_radius = 5.0e-3 * scale_factor
+            
+            # # Adjust density to maintain proper mass distribution
+            scaled_density = 0.3 / (scale_factor * scale_factor)  # Inverse square for area scaling
+
+            self.builder.add_aniso_cloth_mesh(
+                pos=wp.vec3(0, 6, 34),
+                rot=wp.quat_from_axis_angle(axis=wp.vec3(1, 0, 0), angle=-wp.pi / 2.0),      
                 vel=wp.vec3(0.0, 0.0, 0.0),
-                mass=0.5,
-                tri_aniso_ke=wp.vec3(1.0e2, 1.0e2, 1.0e1),
-                tri_ka=1.0e2,
-                tri_kd=2.0e-6,
-                edge_aniso_ke=wp.vec3(2.0e-4, 1.0e-4, 5.0e-5),
-                particle_radius = self.cloth_particle_radius,
+                edge_aniso_ke=wp.vec3(2.0e-5, 1.0e-5, 5.0e-6),
+                panel_verts=garment_mesh_uv_scaled.tolist(),  # Use scaled UV coordinates
+                panel_indices=garment_mesh_uv_indices.tolist(),
+                vertices=garment_mesh_points_scaled.tolist(),  # Use scaled vertices
+                indices=garment_mesh_indices.tolist(),
+                density=0.3,  # Use scaled density
+                scale=1.0,  # Always use 1.0 when manually scaling
+                particle_radius=scaled_particle_radius,  # Use scaled radius
+            )
+        
+            # add a table
+            self.builder.add_shape_box(
+                body=self.builder.add_body(),
+                hx=50,
+                hy=0.5,
+                hz=40,
             )
 
-            
-            # self.builder.color()
-        self.model = self.builder.finalize(requires_grad=False)
-        
-        self.model.soft_contact_ke = self.soft_contact_ke
-        self.model.soft_contact_kd = self.soft_contact_kd
-        self.model.soft_contact_mu = self.self_contact_friction
+        self.model = self.builder.finalize()
 
-        # Contact parameters are set via the collision pipeline during collide() call
-        # They are passed as parameters to the collide() method, not set as attributes
-        
-        # Remove the conflicting tiny contact parameters
-        # set up contact query and contact detection distances
-        # self.model.soft_contact_radius = 0.2e-2
-        # self.model.soft_contact_margin = 0.35e-2
-        # self.model.soft_contact_ke = 1.0e1
-        # self.model.soft_contact_kd = 1.0e-6
-        # self.model.soft_contact_mu = 0.2
+        self.model.soft_contact_radius = 0.2e-2
+        self.model.soft_contact_margin = 0.35e-2
+        self.model.soft_contact_ke = 1.0e1
+        self.model.soft_contact_kd = 1.0e-6
+        self.model.soft_contact_mu = 0.2
 
 
         if num_frames is None:
@@ -333,50 +298,41 @@ class Example:
         self.sim_step = 0
         self.sim_time = 0.0
 
+
+        self.sim_time = 0.0
+
+        # initialize robot solver
+        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
+        self.set_up_control()
+
+        self.cloth_solver: Style3DSolver | None = None
+        if self.add_cloth:
+            # initialize cloth solver
+            #   set edge rest angle to zero to disable bending, this is currently a workaround to make VBDSolver stable
+            #   TODO: fix VBDSolver's bending issue
+            self.model.edge_rest_angle.zero_()
+            self.cloth_solver = Style3DSolver(
+                self.model,
+                iterations=self.iterations,
+                # integrate_with_external_rigid_solver = True
+                # self_contact_radius=self.self_contact_radius,
+                # self_contact_margin=self.self_contact_margin,
+                # handle_self_contact=True,
+                # vertex_collision_buffer_pre_alloc=32,
+                # edge_collision_buffer_pre_alloc=64,
+                # integrate_with_external_rigid_solver=True,
+                # collision_detection_interval=-1,
+            )
+            self.cloth_solver.precompute(
+                self.builder,
+            )
+
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.target_joint_qd = wp.empty_like(self.state_0.joint_qd)
 
         self.control = self.model.control()
         self.contacts = self.model.collide(self.state_0)
-
-        self.sim_time = 0.0
-
-        # initialize robot solver
-        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
-        # self.robot_solver = Style3DSolver(self.model)
-        self.set_up_control()
-
-        self.cloth_solver: VBDSolver | Style3DSolver | None = None
-        if self.add_cloth:
-            # initialize cloth solver
-            #   set edge rest angle to zero to disable bending, this is currently a walkaround to make VBDSolver stable
-            #   TODO: fix VBDSolver's bending issue
-            self.model.edge_rest_angle.zero_()
-            # self.cloth_solver = VBDSolver(
-            #     self.model,
-            #     iterations=self.iterations,
-            #     self_contact_radius=self.self_contact_radius,
-            #     self_contact_margin=self.self_contact_margin,
-            #     handle_self_contact=True,
-            #     vertex_collision_buffer_pre_alloc=32,
-            #     edge_collision_buffer_pre_alloc=64,
-            #     integrate_with_external_rigid_solver=True,
-            #     collision_detection_interval=-1,
-            # )
-            
-            self.cloth_solver = Style3DSolver(
-                self.model,
-                iterations=self.iterations,
-                # self_contact_radius=self.self_contact_radius,
-                # self_contact_margin=self.self_contact_margin,
-                # handle_self_contact=True,
-                # vertex_collision_buffer_pre_alloc=32,
-                # edge_collision_buffer_pre_alloc=64,
-                integrate_with_external_rigid_solver=True,
-                # collision_detection_interval=-1,
-            )
-            self.cloth_solver.precompute(self.builder)
 
         if self.stage_path is not None:
             self.renderer = newton.utils.SimRendererUsd(
@@ -390,49 +346,20 @@ class Example:
                 # enable_backface_culling=False,
             )
 
+            self.renderer.enable_backface_culling = False
+            self.renderer.render_wireframe = True
+            self.renderer.show_particles = True 
+            self.renderer.draw_grid = True
+            self.renderer.paused = True
+
         else:
             self.renderer = None
 
         # graph capture
         if self.add_cloth:
             self.capture_cuda_graph()
-    
-    
-    def _render_coordinate_axes(self, scale=100.0):
-        # axis endpoints
-        origin = np.array([0.0, 0.0, 0.0])
-        x_axis = np.array([scale, 0.0, 0.0])
-        y_axis = np.array([0.0, scale, 0.0])
-        z_axis = np.array([0.0, 0.0, scale])
-
-        # x axis in red
-        self.renderer.render_line_strip(
-            name="x_axis",
-            vertices=np.array([origin, x_axis]),
-            color=(1.0, 0.0, 0.0),
-            radius=0.01 * scale
-        )
-
-        # y axis in green
-        self.renderer.render_line_strip(
-            name="y_axis",
-            vertices=np.array([origin, y_axis]),
-            color=(0.0, 1.0, 0.0),
-            radius=0.01 * scale
-        )
-
-        # z axis in blue
-        self.renderer.render_line_strip(
-            name="z_axis",
-            vertices=np.array([origin, z_axis]),
-            color=(0.0, 0.0, 1.0),
-            radius=0.01 * scale
-        )
-
 
     def set_up_control(self):
-        wp.set_module_options({"enable_backward": True})
-        
         self.control = self.model.control()
 
         # we are controlling the velocity
@@ -467,20 +394,6 @@ class Example:
         self.initial_pose = self.model.joint_q.numpy()
 
     def capture_cuda_graph(self):
-        if self.cuda_graph is None:
-            # Initial graph launch, load modules (necessary for drivers prior to CUDA 12.3)
-            wp.load_module(newton.solvers.euler.kernels, device=wp.get_device())
-            wp.load_module(newton.sim.articulation, device=wp.get_device())
-            wp.set_module_options({"block_dim": 16}, newton.geometry.kernels)
-            wp.load_module(newton.geometry.kernels, device=wp.get_device())
-            # wp.set_module_options({"block_dim": 256}, newton.solvers.vbd.solver_vbd)
-            # wp.load_module(newton.solvers.vbd.solver_vbd, device=wp.get_device())
-
-            # Initial graph launch, load modules (necessary for drivers prior to CUDA 12.3)
-            wp.load_module(newton.solvers.style3d.kernels, device=wp.get_device())
-            wp.load_module(newton.solvers.style3d.linear_solver, device=wp.get_device())
-
-
         if self.use_cuda_graph:
             with wp.ScopedCapture() as capture:
                 self.integrate_frame()
@@ -585,8 +498,7 @@ class Example:
         with tape:
             eval_fk(model, joint_q, joint_qd, self.temp_state_for_jacobian)
             wp.launch(
-                self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd], outputs=[self.body_out],
-                # device = model.device
+                self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd], outputs=[self.body_out]
             )
 
         for i in range(out_dim):
@@ -618,7 +530,6 @@ class Example:
                 wp.transform(*self.target[:7]),
             ],
             outputs=[self.ee_delta],
-            # device = self.device
         )
 
         self.compute_body_jacobian(
@@ -659,7 +570,7 @@ class Example:
         self.target_joint_qd.assign(delta_q)
 
     def step(self):
-        self.generate_control_joint_qd(self.state_0)
+        # self.generate_control_joint_qd(self.state_0)
         if self.use_cuda_graph:
             wp.capture_launch(self.cuda_graph)
             self.sim_time += self.sim_dt * self.num_substeps
@@ -667,10 +578,13 @@ class Example:
             self.integrate_frame()
 
     def integrate_frame(self):
+
         for _step in range(self.num_substeps):
-            # robot sim
+            # # robot sim
             self.state_0.clear_forces()
             self.state_1.clear_forces()
+
+            temp =0
 
             if self.add_robot:
                 particle_count = self.model.particle_count
@@ -679,6 +593,7 @@ class Example:
                 self.model.gravity = wp.vec3(0)
 
                 # Update the robot pose - this will modify state_0 and copy to state_1
+                temp = self.model.shape_contact_pair_count
                 self.model.shape_contact_pair_count = 0
 
                 self.state_0.joint_qd.assign(self.target_joint_qd)
@@ -690,8 +605,10 @@ class Example:
                 self.model.particle_count = particle_count
                 self.model.gravity = wp.vec3(0, self.gravity, 0)
 
-            # cloth sim
-            self.contacts = self.model.collide(self.state_0, soft_contact_margin=self.cloth_body_contact_margin)
+            self.model.shape_contact_pair_count = temp
+            
+            # # cloth sim
+            self.contacts = self.model.collide(self.state_0)
 
             if self.add_cloth:
                 self.cloth_solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
@@ -707,16 +624,10 @@ class Example:
         with wp.ScopedTimer("render", active=False):
             self.renderer.begin_frame(self.sim_time)
             self.renderer.render(self.state_0)
-            self._render_coordinate_axes(scale=100.0)
             self.renderer.end_frame()
-
-            if self.renderer:
-                print(f"Saving USD stage... {frame_idx}")
-                self.renderer.save()
 
 
 if __name__ == "__main__":
-
     import argparse
 
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -724,7 +635,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--stage-path",
         type=lambda x: None if x == "None" else str(x),
-        default="example_robot_manipulating_cloth.usd",
+        default="example_robot_manipulating_cloth_style3d.usd",
         help="Path to the output USD file.",
     )
     parser.add_argument(
@@ -736,17 +647,17 @@ if __name__ == "__main__":
 
     args = parser.parse_known_args()[0]
 
-    print(f"Running example with device: {args.device}, stage path: {args.stage_path}, num frames: {args.num_frames}")
-
     with wp.ScopedDevice(args.device):
         example = Example(stage_path=args.stage_path, num_frames=args.num_frames)
 
         for frame_idx in range(example.num_frames):
             example.step()
 
-            if example.cloth_solver and not (frame_idx % 10):
-                # example.cloth_solver.rebuild_bvh(example.state_0)
-                example.capture_cuda_graph()
+            # example.capture_cuda_graph()
+
+            # if example.cloth_solver and not (frame_idx % 10):
+            #     # example.cloth_solver.rebuild_bvh(example.state_0)
+            #     example.capture_cuda_graph()
 
             example.render()
 

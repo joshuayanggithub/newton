@@ -125,6 +125,8 @@ class Example:
         mesh_points = np.array(usd_geom.GetPointsAttr().Get())
         mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
 
+        (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt.obj"))
+
         mesh = newton.Mesh(mesh_points, mesh_indices)
 
         cloth_builder.add_shape_mesh(

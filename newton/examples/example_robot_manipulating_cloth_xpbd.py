@@ -227,7 +227,7 @@ class Example:
 
         # add a table
         self.builder.add_shape_box(-1, wp.transform(wp.vec3(0, 0, 50), wp.quat_identity()), hx=40, hy=10, hz=40)
-
+        
         # add the T-shirt
         usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
         usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
