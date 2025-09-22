@@ -33,18 +33,13 @@ from pxr import Usd, UsdGeom
 
 import newton
 import newton.examples
-import newton.geometry.kernels
-# import newton.geometry.utils
-import newton.sim.articulation
-import newton.solvers.euler.kernels
-import newton.solvers.vbd.solver_vbd
-import newton.utils
-from newton.sim import Model, ModelBuilder, State, eval_fk
-from newton.solvers import FeatherstoneSolver, VBDSolver
-from newton.solvers.featherstone.kernels import transform_twist
+import newton.geometry
 
+import newton.utils
+from newton import Model, ModelBuilder, State, eval_fk
+from newton.solvers import SolverFeatherstone, SolverVBD
+from newton.utils import transform_twist
 import trimesh
-import open3d as o3d
 
 import torch
 
@@ -389,7 +384,7 @@ class Example:
 
         # add the T-shirt
 
-        (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("rand_0RB48NAGMQ_sim.ply"))
+        (mesh_points, mesh_indices ) = newton._src.geometry.utils.load_mesh(newton.examples.get_asset("rand_0RB48NAGMQ_sim.ply"))
         # (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_simplified.obj"))
        
         # (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_processed.obj2"))
@@ -478,16 +473,16 @@ class Example:
         self.closest_mesh_positions = []
 
         # initialize robot solver
-        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
+        self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.num_substeps)
         self.set_up_control()
 
-        self.cloth_solver: VBDSolver | None = None
+        self.cloth_solver: SolverVBD | None = None
         if self.add_cloth:
             # initialize cloth solver
             #   set edge rest angle to zero to disable bending, this is currently a walkaround to make VBDSolver stable
             #   TODO: fix VBDSolver's bending issue
             self.model.edge_rest_angle.zero_()
-            self.cloth_solver = VBDSolver(
+            self.cloth_solver = SolverVBD(
                 self.model,
                 iterations=self.iterations,
                 self_contact_radius=self.self_contact_radius,
@@ -501,7 +496,7 @@ class Example:
 
 
         if self.stage_path is not None:
-            self.renderer = newton.utils.SimRendererUsd(
+            self.renderer = newton.viewer.RendererUsd(
                 stage=self.stage_path,
                 model=self.model,
                 scaling=0.05, #0.05 originally
@@ -611,15 +606,6 @@ class Example:
         self.initial_pose_left = self.model.joint_q.numpy()[9:18]
 
     def capture_cuda_graph(self):
-        if self.cuda_graph is None:
-            # Initial graph launch, load modules (necessary for drivers prior to CUDA 12.3)
-            wp.load_module(newton.solvers.euler.kernels, device=wp.get_device())
-            wp.load_module(newton.sim.articulation, device=wp.get_device())
-            wp.set_module_options({"block_dim": 16}, newton.geometry.kernels)
-            wp.load_module(newton.geometry.kernels, device=wp.get_device())
-            wp.set_module_options({"block_dim": 256}, newton.solvers.vbd.solver_vbd)
-            wp.load_module(newton.solvers.vbd.solver_vbd, device=wp.get_device())
-
         if self.use_cuda_graph:
             with wp.ScopedCapture() as capture:
                 self.integrate_frame()
@@ -636,7 +622,7 @@ class Example:
 
         #Robot 1 (Right robot) - joints 0-8
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(
@@ -665,7 +651,7 @@ class Example:
 
         # Robot 2 (Left robot) - joints 9-17
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(

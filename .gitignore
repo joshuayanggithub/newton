@@ -37,3 +37,8 @@ docs/_build/
 asv/env
 asv/results
 asv/html
+
+
+newton/examples/assets
+
+.DS_Store
