@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import math
 
 import numpy as np
@@ -435,12 +436,13 @@ class Example:
 
         print(self.cloth_name)
 
-        obj_file_path = os.path.join(
+        cloth_path = os.path.join(
                 "/scratch/joshuaya/GarmentCodeData/garments_5000_1",
                 "default_body",
                 self.cloth_name,
-                f"{self.cloth_name}_sim.ply",
             )
+
+        obj_file_path = os.path.join(cloth_path, f"{self.cloth_name}_sim.ply")
         
         # obj_file_path = os.path.join(
         #         "/scratch/joshuaya/jacket_2200",
@@ -450,16 +452,25 @@ class Example:
 
         
         mesh = trimesh.load(
-            obj_file_path,
+            os.path.join(cloth_path, f"{self.cloth_name}_sim.ply"),
             force='mesh',
             process=False,
             maintain_order=True
         )
 
         v, f = igl.read_triangle_mesh(obj_file_path)
+        label_to_indices = {}
 
-        # with open(os.path.join("/scratch/joshuaya/GarmentCodeData/garments_5000_1", "default_body", self.cloth_name, f"{self.cloth_name}_vertex_labels.yaml")) as f:
-        #     data = yaml.safe_load(f)
+        path = os.path.join(cloth_path, f"{self.cloth_name}_sim_segmentation.txt")
+
+        with open(path) as f:
+            for idx, line in enumerate(f):
+                labels = line.strip().split(",")
+                for label in labels:
+                    if label not in label_to_indices:
+                        label_to_indices[label] = []
+                    label_to_indices[label].append(idx)
+
 
         mesh_points = np.asarray(mesh.vertices)
         mesh_indices = np.asarray(mesh.faces.flatten(), dtype=np.int32)       # (M,3)
@@ -467,11 +478,11 @@ class Example:
         v_map = self.v_id_map(mesh_points)
 
         # remap YAML indices to actual mesh indices
-        yaml_left_armhole = range(0, 100)
+        yaml_left_armhole = label_to_indices['sl_right_cuff_skirt_f']
         # print(yaml_left_armhole)
         remapped_indices = [i for i, actual in enumerate(v_map) if actual in yaml_left_armhole]
 
-        left_armhole_vertices = v[yaml_left_armhole]
+        left_armhole_vertices = v[remapped_indices]
 
         # labels = []
         # with open("sim_segmentation.txt", "r") as f:
@@ -607,118 +618,6 @@ class Example:
             radius=0.5,
             as_spheres=True
         )
-
-        # self.renderer.render_sphere(
-        #     pos=[          53.29821593524838,
-        #   108.45404375905261,
-        #   17.5],
-        #     rot=wp.quat_from_axis_angle(wp.vec3(0, 0, 1), -45.482999999999976 / 180 * math.pi),
-        #     name="left_sleeve_f",
-        #     color=(1, 0, 0),
-        #     radius=1.0,
-        # )
-
-        # local 2D vertices
-        verts_2d = [
-            [0.0, 0.0],
-            [-25.508638249284797, 0.0],
-            [-25.508638249284797, 7.0],
-            [0.0, 7.0]
-        ]
-
-        # embed in 3D (z=0 for panel plane)
-        verts_3d = [[x, y, 0.0] for x, y in verts_2d]
-
-        # panel transform
-        translation = wp.vec3(25.508638249284797, 145.6638, -10.0)
-        rotation = wp.quat_identity()  # no rotation
-
-        # place vertices in world space
-        world_verts = [v + translation for v in verts_3d]
-
-        # render each vertex as a small sphere
-        for i, v in enumerate(world_verts):
-            self.renderer.render_sphere(
-                pos=v,
-                rot=wp.quat_identity(),
-                name=f"left_collar_back_v{i}",
-                color=(0, 1, 0),
-                radius=0.5,
-            )
-
-        verts_2d = [
-            [0.0, 0.0],
-            [-47.31425689660513, 0.0],
-            [-38.15655474933653, -19.77810837976386],
-            [0.0, -27.064775301105776]
-        ]
-
-        # embed in 3D (z=0 plane)
-        verts_3d = [wp.vec3(x, y, 0.0) for x, y in verts_2d]
-
-        # translation
-        translation = wp.vec3(53.29821593524838, 108.45404375905261, 17.5)
-
-        # rotation about z-axis (degrees -> radians)
-        angle_z = math.radians(45.482999999999976)
-        rot_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), angle_z)
-
-        # transform vertices into world space
-        world_verts = [v + translation for v in verts_3d]
-
-        # render spheres at each vertex
-        for i, v in enumerate(world_verts):
-            self.renderer.render_sphere(
-                pos=v,
-                rot=rot_quat,
-                name=f"left_sleeve_f_v{i}",
-                color=(0, 0, 1),
-                radius=0.5,
-            )
-
-        # local 2D vertices
-        verts_2d = [
-            [0.0, 0.0],
-            [0.0, -26.685586172606115],
-            [-38.15655474933653, -19.50100858505069],
-            [-47.31425689660512, 0.0]
-        ]
-
-        # embed in 3D (z=0 plane)
-        verts_3d = [wp.vec3(x, y, 0.0) for x, y in verts_2d]
-
-        # translation
-        translation = wp.vec3(53.29821593524838, 108.45404375905261, -12.5)
-
-        # rotation about z-axis (degrees → radians)
-        angle_z = math.radians(-45.482999999999976)
-        rot_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), angle_z)
-
-        # transform into world space
-        world_verts = [v + translation for v in verts_3d]
-
-        # render each vertex
-        for i, v in enumerate(world_verts):
-            self.renderer.render_sphere(
-                pos=v,
-                rot=rot_quat,
-                name=f"left_sleeve_b_v{i}",
-                color=(1, 0.5, 0),  # orange to distinguish back sleeve
-                radius=0.5,
-            )
-
-
-        # self.renderer.render_sphere(
-        #     pos = [          0.0,
-        #   97.85775552378857,
-        #   30.0],
-        #     rot=wp.quat_identity(),
-        #     name="center3",
-        #     color=(1, 0, 0),
-        #     radius=1.0,
-        # )
-
-                  
 
         # self.renderer.render_points(
         #     points= right_armhole_vertices,
