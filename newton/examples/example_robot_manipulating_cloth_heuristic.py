@@ -28,6 +28,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from sklearn.decomposition import PCA
 import warp as wp
 from pxr import Usd, UsdGeom
 
@@ -42,6 +43,7 @@ from newton.utils import transform_twist
 import trimesh
 
 import torch, os, yaml
+from scipy.spatial import KDTree
 
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
@@ -430,45 +432,42 @@ class Example:
 
         self.cloth_name = cloth_name
 
-        mesh = trimesh.load(os.path.join("/scratch/joshuaya/GarmentCodeData/garments_5000_1", "default_body", self.cloth_name, f"{self.cloth_name}_sim.ply"))
-
-        angle = np.radians(90)
-        rotation_matrix = trimesh.transformations.rotation_matrix(
-            angle, [1, 0, 0]  # axis of rotation
+        self.cloth_path = os.path.join(
+            "/scratch/joshuaya/GarmentCodeData/garments_5000_1",
+            "default_body",
+            self.cloth_name,
         )
-        mesh.apply_transform(rotation_matrix)
-        mesh.export(newton.examples.get_asset("temp.ply"))
 
-        # add the T-shirt
-        (mesh_points, mesh_indices) = newton._src.geometry.utils.load_mesh(newton.examples.get_asset("temp.ply"))
+        mesh_path = os.path.join(
+            self.cloth_path,
+            f"{self.cloth_name}_sim.ply"
+        )
+
+
+        mesh = trimesh.load(mesh_path)
+
+        mesh_points = np.array(mesh.vertices, dtype=np.float32)
+        mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+        
+        #find the corresponding keypoints from segmentation file, before applying any scaling or rotation
+        self.load_keypoints_from_segmentation(meshpoints=mesh_points, indices=mesh_indices)
+
+        #apply the rotation matrix
+        angle = np.radians(90)
+        rotation_matrix = trimesh.transformations.rotation_matrix(angle, [1, 0, 0])
+        mesh.apply_transform(rotation_matrix)
+
+        # pass vertices and faces directly
+        mesh_points = np.array(mesh.vertices, dtype=np.float32)
+        mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
 
         vertices = [wp.vec3(v) for v in mesh_points]
 
         cloth_center = self.center_cloth(mesh_points)
 
-        # mean_x = cloth_center['mean_x']
-        # mean_y = cloth_center['mean_y']
-        # mean_z = cloth_center['mean_z']
-        # min_z = cloth_center['min_z']
-        # max_z = cloth_center['max_z']
-        # min_y = cloth_center['min_y']
-        # max_y = cloth_center['max_y']
-        # max_x = cloth_center['max_x']
-        # min_x = cloth_center['min_x']
-
         print(f"centered cloth at x: {self.mean_x}, y: {self.mean_y}, z: {self.mean_z} with min z: {self.min_z}")
 
-        vertices = [wp.vec3(v[0]-self.mean_x, v[1]-self.min_y + self.transform_down + 7, v[2]-self.mean_z) for v in mesh_points]
-
-        with open(os.path.join("/scratch/joshuaya/GarmentCodeData/garments_5000_1", "default_body", self.cloth_name, f"{self.cloth_name}_vertex_labels.yaml")) as f:
-            data = yaml.safe_load(f)
-
-        left_armhole_indices = data["left_armhole"]
-        right_armhole_indices = data["right_armhole"]
-
-        left_armhole_vertices = [vertices[i] for i in left_armhole_indices]
-        right_armhole_vertices = [vertices[i] for i in right_armhole_indices]
-
+        # vertices = [wp.vec3(v[0]-self.mean_x, v[1]-self.min_y + self.transform_down + 7, v[2]-self.mean_z) for v in mesh_points]
 
         self.is_right_arm_folded = False 
         self.is_left_arm_folded = False
@@ -479,8 +478,8 @@ class Example:
                 indices=mesh_indices,
                 rot=wp.quat_identity(),
                 # rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), np.pi / 2),
-                # pos=wp.vec3(-self.mean_x, -self.min_y + self.transform_down + 7, -self.mean_z),
-                pos=wp.vec3(0.0, 0.0, 0.0),
+                pos=wp.vec3(-self.mean_x, -self.min_y + self.transform_down, -self.mean_z),
+                # pos=wp.vec3(0.0, 0.0, 0.0),
                 vel=wp.vec3(0.0, 0.0, 0.0),
                 density=0.01,
                 scale=self.scaled_width,
@@ -578,23 +577,7 @@ class Example:
             )
         else:
             self.renderer = None
-
-        self.renderer.render_points(
-            points= left_armhole_vertices,
-            name="left_armhole",
-            colors=(0.75, 1, 0),
-            radius=1.0,
-            as_spheres=True
-        )
-
-        self.renderer.render_points(
-            points= right_armhole_vertices,
-            name="right_armhole",
-            colors=(1, 0.75, 0.8),
-            radius=1.0,
-            as_spheres=True
-        )
-
+    
 
         # graph capture
         if self.add_cloth:
@@ -629,6 +612,7 @@ class Example:
         max_x = mesh_points_np[:, 0].max()
         min_x = mesh_points_np[:, 0].min()
 
+        #keep width less than 80 cm, for now...
         self.scaled_width = min(80 / (max_x - min_x), 1.0)
         # self.cloth_particle_radius *= 1/self.scaled_width
 
@@ -654,6 +638,118 @@ class Example:
         print(f"Cloth X range: {self.min_x} to {self.max_x}")
         print(f"Cloth Y range: {self.min_y} to {self.max_y}")
         print(f"Cloth Z range: {self.min_z} to {self.max_z}")
+
+    def v_id_map(self,vertices):
+        v_map = [None] * len(vertices)
+        v_map[0] = 0
+        for i in range(1, len(vertices)):
+            if all(vertices[i - 1] == vertices[i]):   # duplicate vertex
+                v_map[i] = v_map[i-1]
+            else:
+                v_map[i] = v_map[i-1] + 1           # new vertex
+        return v_map
+    
+    def load_keypoints_from_segmentation(self, meshpoints, indices):
+        index_mapping = {} #maps from vertex index to label
+        label_mapping = {} #maps from label to list of vertex indices
+
+        v_map = self.v_id_map(meshpoints)
+
+        #parse the segmentation txt file
+        with open(os.path.join(self.cloth_path, f"{self.cloth_name}_sim_segmentation.txt")) as f:
+            for lineno, line in enumerate(f, start=1):  # line numbers start at 1, lineno -1 = vertex index
+                labels = line.strip().split(",")
+                for label in labels:
+                    index_mapping[lineno-1] = label
+                    if label in label_mapping:
+                        label_mapping[label].append(lineno-1)
+                    else:
+                        label_mapping[label] = [lineno]
+
+        #position invariant label mapping
+        self.pinv_label_mapping = {}
+
+        
+        for label, indices in label_mapping.items():
+            #we need to find the particle index matching the segmentation point in the cloth
+            remapped_indices = [i for i, actual in enumerate(v_map) if actual in indices]
+
+            label_positions = [meshpoints[i] for i in remapped_indices]
+            label_positions = np.array(label_positions)
+            
+            self.pinv_label_mapping[label] = []
+
+            # if "stitch" in label:
+            #     self.renderer.render_points(
+            #         points=[wp.vec3(v) for v in label_positions],
+            #         name=label,
+            #         colors=(1, 0, 0),
+            #         radius=0.7,
+            #         as_spheres=True
+            #     )
+
+            if "sleeve" in label and ("right" in label or "left" in label):
+                # self.renderer.render_points(
+                #     points=[wp.vec3(v) for v in label_positions],
+                #     name=label,
+                #     colors=(0, 1, 1),
+                #     radius=0.7,
+                #     as_spheres=True
+                # )
+
+                # 1. Center points
+                X_centered = label_positions - label_positions.mean(axis=0)
+
+                # 2. Compute PCA
+                pca = PCA(n_components=3)
+                pca.fit(X_centered)
+                sleeve_axis = pca.components_[0]  # first principal component = sleeve axis
+
+                # 3. Project points along the axis
+                projections = X_centered.dot(sleeve_axis)  # scalar positions along axis
+
+                # 4. Find endpoints along the sleeve
+                num_endpoints = max(20, int(len(label_positions) * 0.03))
+                end_indices = np.argsort(projections)[:num_endpoints]  # last 10 = largest
+                sleeve_endpoints =  label_positions[end_indices]
+
+                sleeve_max_y_idx = np.argmax(sleeve_endpoints[:, 1])
+                sleeve_max_y_point = sleeve_endpoints[sleeve_max_y_idx]
+
+                # end_sleeves = [label_positions[i] for i in projections]
+
+                tree = KDTree(meshpoints)
+                dist, max_y_idx = tree.query(sleeve_max_y_point)
+
+                if "right" in label:
+                    self.right_sleeve_end_idx = max_y_idx
+                elif "left" in label:
+                    self.left_sleeve_end_idx = max_y_idx
+
+                # self.renderer.render_points(
+                #     points=[wp.vec3(v) for v in sleeves],
+                #     name="end_sleeves_" + label,
+                #     colors=(0, 1, 0),
+                #     radius=0.7,
+                #     as_spheres=True
+                # )
+
+
+
+
+        
+        print("done with loading segmentation")
+
+
+    def render_stitches(self):
+        for label, v_indices in self.pinv_label_mapping.items():
+            self.render_points(
+                points=[self.state_0.particle_q.numpy()[i] for i in v_indices],
+                name=label,
+                colors=(1, 0, 0),
+                radius=0.7,
+                as_spheres=True
+            )
 
     def find_keypoints(self):
         """
@@ -733,8 +829,11 @@ class Example:
         self.keypoint_positions["bottom_left"] = (waist_width/2, 0.0, max_z - shirt_length)
         self.keypoint_positions["bottom_right"] = (-waist_width/2, 0.0, max_z - shirt_length)
 
-        self.keypoint_positions["top_left"] = ((waist_width/2 + np.cos(np.radians(sleeve_angle)) * sleeve_length), 0.0 , max_z - np.cos(np.sin(sleeve_angle)) * sleeve_length)
-        self.keypoint_positions["top_right"] = (-(waist_width/2 + np.cos(np.radians(sleeve_angle)) * sleeve_length), 0.0 , max_z - np.cos(np.sin(sleeve_angle)) * sleeve_length)
+        # self.keypoint_positions["top_left"] = ((waist_width/2 + np.cos(np.radians(sleeve_angle)) * sleeve_length), 0.0 , max_z - np.cos(np.sin(sleeve_angle)) * sleeve_length)
+        # self.keypoint_positions["top_right"] = (-(waist_width/2 + np.cos(np.radians(sleeve_angle)) * sleeve_length), 0.0 , max_z - np.cos(np.sin(sleeve_angle)) * sleeve_length)
+
+        self.keypoint_positions["top_left"] = particles[self.left_sleeve_end_idx]
+        self.keypoint_positions["top_right"] = particles[self.right_sleeve_end_idx]
 
     def get_current_keypoint_positions(self):
         keypoint_names = list(self.keypoint_positions.keys())
@@ -1266,6 +1365,10 @@ class Example:
 
             if len(self.keypoint_vertices) >0:
                 self.render_keypoints()
+            
+            # if len(self.pinv_label_mapping) >0:
+                # self.render_stitches()
+            
             self.renderer.end_frame()
 
             # if self.renderer:

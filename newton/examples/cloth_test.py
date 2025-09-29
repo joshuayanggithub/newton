@@ -432,7 +432,7 @@ class Example:
 
         self.cloth_name = cloth_name
 
-        import kaolin
+        # import kaolin
 
         print(self.cloth_name)
 
