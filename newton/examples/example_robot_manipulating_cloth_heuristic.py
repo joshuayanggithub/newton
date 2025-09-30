@@ -370,7 +370,7 @@ class Example:
 
         #0-100 run: particle radius 0.55
         #100-85 run: particle radius 0.85
-        self.cloth_particle_radius = 0.4
+        self.cloth_particle_radius = 0.7
         self.cloth_body_contact_margin = 1.0
         #       self-contact
         self.self_contact_radius = 0.2
@@ -379,7 +379,7 @@ class Example:
         self.soft_contact_ke = 1e4
         self.soft_contact_kd = 2e-3
 
-        self.robot_friction = 0.2
+        self.robot_friction = 1.0
         self.table_friction = 0.6 # 0.5
         self.self_contact_friction = 0.25 
 
@@ -456,14 +456,16 @@ class Example:
         angle = np.radians(90)
         rotation_matrix = trimesh.transformations.rotation_matrix(angle, [1, 0, 0])
         mesh.apply_transform(rotation_matrix)
+        mesh.export(newton.examples.get_asset("temp.ply"))
 
-        # pass vertices and faces directly
-        mesh_points = np.array(mesh.vertices, dtype=np.float32)
-        mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+        (mesh_points, mesh_indices) = newton._src.geometry.utils.load_mesh(newton.examples.get_asset("temp.ply"))
+        # # pass vertices and faces directly
+        # mesh_points = np.array(mesh.vertices, dtype=np.float32)
+        # mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
 
         vertices = [wp.vec3(v) for v in mesh_points]
 
-        cloth_center = self.center_cloth(mesh_points)
+        self.center_cloth(mesh_points)
 
         print(f"centered cloth at x: {self.mean_x}, y: {self.mean_y}, z: {self.mean_z} with min z: {self.min_z}")
 
@@ -478,7 +480,7 @@ class Example:
                 indices=mesh_indices,
                 rot=wp.quat_identity(),
                 # rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), np.pi / 2),
-                pos=wp.vec3(-self.mean_x, -self.min_y + self.transform_down, -self.mean_z),
+                pos=wp.vec3(-self.mean_x, -self.min_y + self.transform_down + 7, -self.mean_z),
                 # pos=wp.vec3(0.0, 0.0, 0.0),
                 vel=wp.vec3(0.0, 0.0, 0.0),
                 density=0.01,
@@ -709,7 +711,7 @@ class Example:
                 projections = X_centered.dot(sleeve_axis)  # scalar positions along axis
 
                 # 4. Find endpoints along the sleeve
-                num_endpoints = max(20, int(len(label_positions) * 0.03))
+                num_endpoints = max(40, int(len(label_positions) * 0.03))
                 end_indices = np.argsort(projections)[:num_endpoints]  # last 10 = largest
                 sleeve_endpoints =  label_positions[end_indices]
 
@@ -1431,8 +1433,8 @@ class Example:
 
         top_right_adjusted = keypoint_positions['top_right'].clone()
         top_left_adjusted = keypoint_positions['top_left'].clone()
-        top_right_adjusted[1] = 0.05
-        top_left_adjusted[1] = 0.05
+        top_right_adjusted[1] = -0.5
+        top_left_adjusted[1] = -0.5
 
         #well one, the 
 
@@ -1502,8 +1504,8 @@ class Example:
         # is_left_arm_folded = True
 
         if not self.is_right_arm_folded and not self.is_left_arm_folded:
-            print(f"\033[91m Executing Action: 'Fold Right Arm' from {keypoint_positions['top_right']} to {right_arm_place_point}  \033[0m")
-            print(f"\033[91m Executing Action: 'Fold Left Arm' from {keypoint_positions['top_left']} to {left_arm_place_point}  \033[0m")
+            print(f"\033[91m Executing Action: 'Fold Right Arm' from {top_right_adjusted} to {right_arm_place_point}  \033[0m")
+            print(f"\033[91m Executing Action: 'Fold Left Arm' from {top_left_adjusted} to {left_arm_place_point}  \033[0m")
             return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
                 top_right_adjusted, right_arm_place_point, is_right=True, prepick_height=20.0 - 10.0
             )], 
