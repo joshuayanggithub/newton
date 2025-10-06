@@ -370,7 +370,7 @@ class Example:
 
         #0-100 run: particle radius 0.55
         #100-85 run: particle radius 0.85
-        self.cloth_particle_radius = 0.7
+        self.cloth_particle_radius = 0.4
         self.cloth_body_contact_margin = 1.0
         #       self-contact
         self.self_contact_radius = 0.2
@@ -446,22 +446,48 @@ class Example:
 
         mesh = trimesh.load(mesh_path)
 
+        if hasattr(mesh, "geometry"):
+            print("multiple geometries")
+
+        #we have to load the mesh originally (untransformed) to find the keypoints first
         mesh_points = np.array(mesh.vertices, dtype=np.float32)
         mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+
+        print(len(mesh_points), "vertices originally")
+
+        self.v_map = self.v_id_map(mesh_points)
+        print(f"found {max(self.v_map)+1} unique vertices from {len(mesh_points)} vertices")
+
+        #remove duplicate vertices
+        unqiue_vert_ind = list(filter(lambda i: i == 0 or self.v_map[i] != self.v_map[i-1], range(len(mesh_points))))
+        unqiue_verts = [mesh_points[i] for i in unqiue_vert_ind]
+                              
+        mesh_points = np.array(unqiue_verts, dtype=np.float32)
+        mesh_indices = np.array([self.v_map[i] for i in mesh_indices], dtype=np.int32)
         
         #find the corresponding keypoints from segmentation file, before applying any scaling or rotation
         self.load_keypoints_from_segmentation(meshpoints=mesh_points, indices=mesh_indices)
 
+        #then finally apply the scaling:
         #apply the rotation matrix
         angle = np.radians(90)
         rotation_matrix = trimesh.transformations.rotation_matrix(angle, [1, 0, 0])
         mesh.apply_transform(rotation_matrix)
-        mesh.export(newton.examples.get_asset("temp.ply"))
+        # mesh.export(newton.examples.get_asset("temp.ply"))
 
-        (mesh_points, mesh_indices) = newton._src.geometry.utils.load_mesh(newton.examples.get_asset("temp.ply"))
-        # # pass vertices and faces directly
-        # mesh_points = np.array(mesh.vertices, dtype=np.float32)
-        # mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+        # (mesh_points, mesh_indices) = newton._src.geometry.utils.load_mesh(newton.examples.get_asset("temp.ply"))
+        # # pass vertices and faces directly to get transformed points
+        mesh_points = np.array(mesh.vertices, dtype=np.float32)
+        mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+
+        #redo the remove of duplicate vertices
+        unqiue_vert_ind = list(filter(lambda i: i == 0 or self.v_map[i] != self.v_map[i-1], range(len(mesh_points))))
+        unqiue_verts = [mesh_points[i] for i in unqiue_vert_ind]
+                              
+        mesh_points = np.array(unqiue_verts, dtype=np.float32)
+        mesh_indices = np.array([self.v_map[i] for i in mesh_indices], dtype=np.int32)
+        print(type(mesh_indices), mesh_indices.shape, mesh_indices[0])
+
 
         vertices = [wp.vec3(v) for v in mesh_points]
 
@@ -655,8 +681,6 @@ class Example:
         index_mapping = {} #maps from vertex index to label
         label_mapping = {} #maps from label to list of vertex indices
 
-        v_map = self.v_id_map(meshpoints)
-
         #parse the segmentation txt file
         with open(os.path.join(self.cloth_path, f"{self.cloth_name}_sim_segmentation.txt")) as f:
             for lineno, line in enumerate(f, start=1):  # line numbers start at 1, lineno -1 = vertex index
@@ -674,9 +698,10 @@ class Example:
         
         for label, indices in label_mapping.items():
             #we need to find the particle index matching the segmentation point in the cloth
-            remapped_indices = [i for i, actual in enumerate(v_map) if actual in indices]
+            # remapped_indices = [i for i, actual in enumerate(self.v_map) if actual in indices]
 
-            label_positions = [meshpoints[i] for i in remapped_indices]
+            #ok if we did the mesh_points duplicate removal before, then we can just use the indices directly
+            label_positions = [meshpoints[i] for i in indices]
             label_positions = np.array(label_positions)
             
             self.pinv_label_mapping[label] = []
