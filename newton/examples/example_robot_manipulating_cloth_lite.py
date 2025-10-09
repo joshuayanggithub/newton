@@ -33,14 +33,10 @@ from pxr import Usd, UsdGeom
 
 import newton
 import newton.examples
-import newton.geometry.kernels
-import newton.sim.articulation
-import newton.solvers.euler.kernels
-import newton.solvers.vbd.solver_vbd
 import newton.utils
-from newton.sim import Model, ModelBuilder, State, eval_fk
-from newton.solvers import FeatherstoneSolver, VBDSolver, SemiImplicitSolver
-from newton.solvers.featherstone.kernels import transform_twist
+from newton import Model, ModelBuilder, State, eval_fk
+from newton.solvers import SolverFeatherstone, SolverVBD
+from newton.utils import transform_twist
 
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
@@ -143,12 +139,7 @@ def compute_body_jacobian(
     body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
     tape = wp.Tape()
     with tape:
-        eval_fk(
-            model,
-            joint_q,
-            joint_qd,
-            out_state,
-        )
+        eval_fk(model, joint_q, joint_qd, out_state)
         wp.launch(compute_body_out, 1, inputs=[out_state.body_qd if velocity else out_state.body_q], outputs=[body_out])
 
     def onehot(i):
@@ -180,7 +171,7 @@ class Example:
 
         # parameters
         #   simulation
-        self.num_substeps = 60 # was 15, will that change anything? 
+        self.num_substeps = 15
         self.iterations = 5
         self.fps = 60
         self.frame_dt = 1 / self.fps
@@ -189,8 +180,7 @@ class Example:
 
         #   contact
         #       body-cloth contact
-        self.cloth_particle_radius = 0.3 #0.8
-        
+        self.cloth_particle_radius = 0.8
         self.cloth_body_contact_margin = 1.0
         #       self-contact
         self.self_contact_radius = 0.2
@@ -202,15 +192,14 @@ class Example:
         self.robot_friction = 1.0
         self.table_friction = 0.5
         self.self_contact_friction = 0.25
-        
+
         #   elasticity
+        self.tri_ke = 1e3
+        self.tri_ka = 1e3
+        self.tri_kd = 1.5e-6
 
-        self.tri_ke = 50 #1e3 
-        self.tri_ka = 50 #1e3
-        self.tri_kd = 1e-4 #1.5e-6
-
-        self.bending_ke = 0.5 #10
-        self.bending_kd = 1e-3 # 1e-4
+        self.bending_ke = 10
+        self.bending_kd = 1e-4
 
         self.gravity = -1000.0  # cm/s^2
 
@@ -246,15 +235,12 @@ class Example:
                 vel=wp.vec3(0.0, 0.0, 0.0),
                 density=0.02,
                 scale=1.0,
-                # tri_ke=self.tri_ke,
-                # tri_ka=self.tri_ka,
-                # tri_kd=self.tri_kd,
-                # edge_ke=self.bending_ke,
-                # edge_kd=self.bending_kd,
+                tri_ke=self.tri_ke,
+                tri_ka=self.tri_ka,
+                tri_kd=self.tri_kd,
+                edge_ke=self.bending_ke,
+                edge_kd=self.bending_kd,
                 particle_radius=self.cloth_particle_radius,
-                tri_ke=1.0e3,
-                tri_ka=1.0e3,
-                tri_kd=1.0e1,
             )
 
             self.builder.color()
@@ -288,35 +274,29 @@ class Example:
         self.sim_time = 0.0
 
         # initialize robot solver
-        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
+        self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.num_substeps)
         self.set_up_control()
 
-        self.cloth_solver: VBDSolver | SemiImplicitSolver | None = None
+        self.cloth_solver: SolverVBD | None = None
         if self.add_cloth:
             # initialize cloth solver
-            #   set edge rest angle to zero to disable bending, this is currently a walkaround to make VBDSolver stable
-            #   TODO: fix VBDSolver's bending issue
+            #   set edge rest angle to zero to disable bending, this is currently a workaround to make SolverVBD stable
+            #   TODO: fix SolverVBD's bending issue
             self.model.edge_rest_angle.zero_()
-
-            # angular_damping (float, optional): Angular damping factor to be used in rigid body integration. Defaults to 0.05.
-            # friction_smoothing (float, optional): Huber norm delta used for friction velocity normalization (see :func:`warp.math.norm_huber`). Defaults to 1.0.
-            # joint_attach_ke (float, optional): Joint attachment spring stiffness. Defaults to 1.0e4.
-            # joint_attach_kd (float, optional): Joint attachment spring damping. Defaults to 1.0e2.
-            self.cloth_solver = SemiImplicitSolver(
+            self.cloth_solver = SolverVBD(
                 self.model,
-
-                # iterations=self.iterations,
-                # self_contact_radius=self.self_contact_radius,
-                # self_contact_margin=self.self_contact_margin,
-                # handle_self_contact=True,
-                # vertex_collision_buffer_pre_alloc=32,
-                # edge_collision_buffer_pre_alloc=64,
-                # integrate_with_external_rigid_solver=True,
-                # collision_detection_interval=-1,
+                iterations=self.iterations,
+                self_contact_radius=self.self_contact_radius,
+                self_contact_margin=self.self_contact_margin,
+                handle_self_contact=True,
+                vertex_collision_buffer_pre_alloc=32,
+                edge_collision_buffer_pre_alloc=64,
+                integrate_with_external_rigid_solver=True,
+                collision_detection_interval=-1,
             )
 
         if self.stage_path is not None:
-            self.renderer = newton.utils.SimRendererUsd(
+            self.renderer = newton.viewer.RendererUsd(
                 stage=self.stage_path,
                 model=self.model,
                 scaling=0.05,
@@ -371,15 +351,6 @@ class Example:
         self.initial_pose = self.model.joint_q.numpy()
 
     def capture_cuda_graph(self):
-        if self.cuda_graph is None:
-            # Initial graph launch, load modules (necessary for drivers prior to CUDA 12.3)
-            wp.load_module(newton.solvers.euler.kernels, device=wp.get_device())
-            wp.load_module(newton.sim.articulation, device=wp.get_device())
-            wp.set_module_options({"block_dim": 16}, newton.geometry.kernels)
-            wp.load_module(newton.geometry.kernels, device=wp.get_device())
-            wp.set_module_options({"block_dim": 256}, newton.solvers.vbd.solver_vbd)
-            wp.load_module(newton.solvers.vbd.solver_vbd, device=wp.get_device())
-
         if self.use_cuda_graph:
             with wp.ScopedCapture() as capture:
                 self.integrate_frame()
@@ -387,10 +358,10 @@ class Example:
             self.cuda_graph = capture.graph
 
     def create_articulation(self, builder):
-        asset_path = newton.utils.download_asset("franka_description")
+        asset_path = newton.utils.download_asset("franka_emika_panda")
 
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str("/scratch/joshuaya/lite6_urdf_2_mjcf/urdf/lite6.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(
@@ -642,7 +613,7 @@ if __name__ == "__main__":
             example.step()
 
             if example.cloth_solver and not (frame_idx % 10):
-                # example.cloth_solver.rebuild_bvh(example.state_0)
+                example.cloth_solver.rebuild_bvh(example.state_0)
                 example.capture_cuda_graph()
 
             example.render()

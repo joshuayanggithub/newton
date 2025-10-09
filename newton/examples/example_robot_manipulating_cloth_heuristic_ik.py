@@ -28,25 +28,22 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from sklearn.decomposition import PCA
 import warp as wp
 from pxr import Usd, UsdGeom
 
 import newton
 import newton.examples
-import newton.geometry.kernels
-# import newton.geometry.utils
-import newton.sim.articulation
-import newton.solvers.euler.kernels
-import newton.solvers.vbd.solver_vbd
+import newton.geometry
+
 import newton.utils
-from newton.sim import Model, ModelBuilder, State, eval_fk
-from newton.solvers import FeatherstoneSolver, VBDSolver
-from newton.solvers.featherstone.kernels import transform_twist
-
+from newton import Model, ModelBuilder, State, eval_fk
+from newton.solvers import SolverFeatherstone, SolverVBD
+from newton.utils import transform_twist
 import trimesh
-import open3d as o3d
 
-import torch
+import torch, os, yaml
+from scipy.spatial import KDTree
 
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
@@ -208,9 +205,12 @@ def compute_body_jacobian(
 class ActionPrimitives:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # arbitrary for now
-        self.init_picker_q = torch.tensor([0.0, 30.0 - 10.0, 45.0], dtype=torch.float32) #its actually necessary to include a default positon that it ends too. Not super necessary but follows the same thing done in cloth_funnel video demos
+
         
+        #its actually necessary to include a default positon that it ends too. Not super necessary but follows the same thing done in cloth_funnel video demos
+        self.init_picker_pos_right = torch.tensor([-10.0, 17.0 - 10.0, 0.0], dtype=torch.float32)
+        self.init_picker_pos_left = torch.tensor([+10.0, 17.0 - 10.0, 0.0], dtype=torch.float32)
+
         self.lift_height = 25.0 - 10.0  # cm, height to lift the cloth during pick and place
         # hmm could take some experimenting but not a big deal
 
@@ -218,22 +218,28 @@ class ActionPrimitives:
         self.pick_and_place_steps = [
             80,  # prepick (like posiiton above)
             120,   # pick
-            80,   # pick
+            100,   # pick
             150,   # prepick
             150,  #  place/preplace
-            40,   # place/preplace
-            100,   # init
+            80,   # place/preplace
+            # 50,  # release
+            50,   # init
         ]
-    
-    def pick_and_place_primitive(self, p1, p2, prepick_lift_height):
-        pick_pos = torch.tensor(p1, dtype=torch.float32) 
-        place_pos = torch.tensor(p2, dtype=torch.float32)  
+
+    def pick_and_place_primitive(self, p1, p2, is_right, prepick_height, lift_height=None):
+        pick_pos = torch.tensor(p1, dtype=torch.float32)
+        place_pos = torch.tensor(p2, dtype=torch.float32)
+
+        # by default equate the 2
+        if lift_height is None:
+            lift_height = prepick_height
 
         acts_primitives = pick_and_place_primitive(
             pick_pos,
             place_pos,
-            self.init_picker_q,
-            prepick_lift_height,
+            (self.init_picker_pos_right if is_right else self.init_picker_pos_left),
+            prepick_height,
+            lift_height
         )
 
         stage_steps = self.pick_and_place_steps
@@ -247,8 +253,10 @@ def pick_and_place_primitive(
     pick_pos,
     place_pos,
     init_pos,
-    prepick_lift_height: float
-):
+    prepick_height: float,
+    lift_height: float,
+): 
+
     #first lets not do batch or num of pick/place yet
     # B = pick_pos.shape[0] #batch size is just 1 
     # N = pick_pos.shape[1] #num of pick/place is still just 1 for us
@@ -258,19 +266,43 @@ def pick_and_place_primitive(
     acts_attach_unpick = torch.tensor([-1.0])
     acts_attach_pick = torch.tensor([1.0])
 
-    #torch.jit.script
-    lift_tensor = torch.tensor([prepick_lift_height], dtype=torch.float32)
-
     prepick_pos = torch.tensor([
         float(pick_pos[0].item()),
-        prepick_lift_height,
+        prepick_height,
         float(pick_pos[2].item()),
     ])
     
+    lift_pos = torch.tensor([
+        float(pick_pos[0].item()),
+        lift_height,
+        float(pick_pos[2].item()),
+    ])
+
     preplace_pos = torch.tensor([
         float(place_pos[0].item()),
-        prepick_lift_height/5,
+        prepick_height/2,
         float(place_pos[2].item()),
+    ])
+
+
+    release_angle = math.pi/4  # 60 degrees wrt to poistive y axis
+    release_dist = 20.0
+
+    preplace_flat_pos = torch.tensor([
+        float(place_pos[0].item()),
+        prepick_height + 8.0,  #height compensated when dipping to flat angle
+        float(place_pos[2].item()),
+    ])
+
+
+    # offset from preplace_pos
+    dy = -release_dist * math.sin(release_angle)
+    dz = -release_dist * math.cos(release_angle)
+
+    release_pos = torch.tensor([
+        float(preplace_pos[0].item()),
+        float(preplace_pos[1].item()) + dy,
+        float(preplace_pos[2].item()) + dz,
     ])
 
     # Create action sequence (each action is (4, ): [x, y, z, gripper])
@@ -280,15 +312,16 @@ def pick_and_place_primitive(
     # last step allows cloth to settle
 
     x_gripper_flat = torch.tensor([0.0])
-    x_gripper_release = torch.tensor([-math.pi/4]) 
+    x_gripper_release = torch.tensor([release_angle]) 
 
     acts_pick_and_place = [
         torch.cat([prepick_pos, x_gripper_flat, acts_attach_unpick], dim=0), #prepick, gripper open
         torch.cat([pick_pos, x_gripper_flat, acts_attach_unpick], dim=0), #pick gripper open
         torch.cat([pick_pos, x_gripper_flat, acts_attach_pick], dim=0), #pick gripper close
-        torch.cat([prepick_pos, x_gripper_flat, acts_attach_pick], dim=0), #prepick gripper close
-        torch.cat([preplace_pos, x_gripper_release, acts_attach_pick], dim=0), #preplace  gripper close
-        torch.cat([preplace_pos, x_gripper_release, acts_attach_unpick], dim=0), #preplace gripper open
+        torch.cat([lift_pos, x_gripper_flat, acts_attach_pick], dim=0), #prepick/lift gripper close
+        torch.cat([preplace_pos, x_gripper_flat, acts_attach_pick], dim=0), #preplace  gripper close
+        torch.cat([preplace_flat_pos, x_gripper_release, acts_attach_unpick], dim=0), #preplace gripper open
+        # torch.cat([release_pos, x_gripper_release, acts_attach_unpick], dim=0), #allow cloth to settle by moving away a bit, gripper open
         torch.cat([init_pos, x_gripper_flat, acts_attach_unpick], dim=0), #init pos gripper open
     ]
     return acts_pick_and_place
@@ -303,12 +336,17 @@ def pick_and_place_primitive(
 class Example:
     def __init__(
         self,
-        stage_path: str | None = "example_robot_manipulating_cloth.usd",
+        stage_path: str | None = "example_robot_manipulating_cloth_heuristic.usd",
         num_frames: int | None = None,
+        cloth_name: str | None = None,
+        device: str = "cuda:0",
     ):
         self.stage_path = stage_path
 
         self.action_primitive_maker = ActionPrimitives()
+
+        # swap between cuda 1 and cuda 0
+        wp.set_device(device)
 
         # self.device = wp.get_device()
         self.cuda_graph = None
@@ -329,7 +367,10 @@ class Example:
 
         #   contact
         #       body-cloth contact
-        self.cloth_particle_radius = 0.75
+
+        #0-100 run: particle radius 0.55
+        #100-85 run: particle radius 0.85
+        self.cloth_particle_radius = 0.4
         self.cloth_body_contact_margin = 1.0
         #       self-contact
         self.self_contact_radius = 0.2
@@ -361,7 +402,7 @@ class Example:
         # parameters for the table 
         self.transform_down = -10.0
         self.table_width = 80
-        self.table_length = 100 
+        self.table_length = 100
         self.table_height = 20
 
         self.builder = ModelBuilder(up_axis=self.up_axis, gravity=self.gravity)  #we only have one modelbuilder
@@ -382,30 +423,79 @@ class Example:
         table_cfg.mu = self.table_friction
         self.builder.add_shape_box(
             -1,
-              wp.transform(wp.vec3(0, 0 + self.transform_down, 50), wp.quat_identity()), 
+              wp.transform(wp.vec3(0, 0 + self.transform_down, 0), wp.quat_identity()), 
               hx=self.table_length/2, hy=self.table_height/2, hz=self.table_width/2,
               cfg =table_cfg
               )
 
         # add the T-shirt
 
-        (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("rand_0DGH540E96_sim.ply"))
-        # (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_simplified.obj"))
-       
-        # (mesh_points, mesh_indices ) = newton.geometry.utils.load_mesh(newton.examples.get_asset("Tshirt_processed.obj2"))
-        # (mesh_points, mesh_indices ) = newton.geometry.utils.remesh(mesh_points, mesh_indices) 
+        self.cloth_name = cloth_name
+
+        self.cloth_path = os.path.join(
+            "/scratch/joshuaya/GarmentCodeData/garments_5000_1",
+            "default_body",
+            self.cloth_name,
+        )
+
+        mesh_path = os.path.join(
+            self.cloth_path,
+            f"{self.cloth_name}_sim.ply"
+        )
+
+
+        mesh = trimesh.load(mesh_path)
+
+        if hasattr(mesh, "geometry"):
+            print("multiple geometries")
+
+        #we have to load the mesh originally (untransformed) to find the keypoints first
+        mesh_points = np.array(mesh.vertices, dtype=np.float32)
+        mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+
+        print(len(mesh_points), "vertices originally")
+
+        self.v_map = self.v_id_map(mesh_points)
+        print(f"found {max(self.v_map)+1} unique vertices from {len(mesh_points)} vertices")
+
+        #remove duplicate vertices
+        unqiue_vert_ind = list(filter(lambda i: i == 0 or self.v_map[i] != self.v_map[i-1], range(len(mesh_points))))
+        unqiue_verts = [mesh_points[i] for i in unqiue_vert_ind]
+                              
+        mesh_points = np.array(unqiue_verts, dtype=np.float32)
+        mesh_indices = np.array([self.v_map[i] for i in mesh_indices], dtype=np.int32)
+        
+        #find the corresponding keypoints from segmentation file, before applying any scaling or rotation
+        self.load_keypoints_from_segmentation(meshpoints=mesh_points, indices=mesh_indices)
+
+        #then finally apply the scaling:
+        #apply the rotation matrix
+        angle = np.radians(90)
+        rotation_matrix = trimesh.transformations.rotation_matrix(angle, [1, 0, 0])
+        mesh.apply_transform(rotation_matrix)
+        # mesh.export(newton.examples.get_asset("temp.ply"))
+
+        # (mesh_points, mesh_indices) = newton._src.geometry.utils.load_mesh(newton.examples.get_asset("temp.ply"))
+        # # pass vertices and faces directly to get transformed points
+        mesh_points = np.array(mesh.vertices, dtype=np.float32)
+        mesh_indices = np.array(mesh.faces.flatten(), dtype=np.int32)
+
+        #redo the remove of duplicate vertices
+        unqiue_vert_ind = list(filter(lambda i: i == 0 or self.v_map[i] != self.v_map[i-1], range(len(mesh_points))))
+        unqiue_verts = [mesh_points[i] for i in unqiue_vert_ind]
+                              
+        mesh_points = np.array(unqiue_verts, dtype=np.float32)
+        mesh_indices = np.array([self.v_map[i] for i in mesh_indices], dtype=np.int32)
+        print(type(mesh_indices), mesh_indices.shape, mesh_indices[0])
+
+
         vertices = [wp.vec3(v) for v in mesh_points]
 
-        # print(len(mesh_points))
+        self.center_cloth(mesh_points)
 
+        print(f"centered cloth at x: {self.mean_x}, y: {self.mean_y}, z: {self.mean_z} with min z: {self.min_z}")
 
-        # for .usd files using Usd
-        # usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
-        # usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
-        # usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
-        # mesh_points = np.array(usd_geom.GetPointsAttr().Get())
-        # mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
-        # vertices = [wp.vec3(v) for v in mesh_points]
+        # vertices = [wp.vec3(v[0]-self.mean_x, v[1]-self.min_y + self.transform_down + 7, v[2]-self.mean_z) for v in mesh_points]
 
         self.is_right_arm_folded = False 
         self.is_left_arm_folded = False
@@ -414,13 +504,13 @@ class Example:
             self.builder.add_cloth_mesh(
                 vertices=vertices,
                 indices=mesh_indices,
-                # rot=wp.quat_identity(),
-                rot=wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -np.pi / 2),
-                # pos=wp.vec3(0.0, 18.0 + self.transform_down, -70.0),
-                pos=wp.vec3(0.0, 9.0 + self.transform_down, 35.0),
+                rot=wp.quat_identity(),
+                # rot=wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), np.pi / 2),
+                pos=wp.vec3(-self.mean_x, -self.min_y + self.transform_down + 7, -self.mean_z),
+                # pos=wp.vec3(0.0, 0.0, 0.0),
                 vel=wp.vec3(0.0, 0.0, 0.0),
                 density=0.01,
-                scale=1.0,
+                scale=self.scaled_width,
                 tri_ke=self.tri_ke,
                 tri_ka=self.tri_ka,
                 tri_kd=self.tri_kd,
@@ -430,6 +520,7 @@ class Example:
             )
 
             self.builder.color()
+
         self.model = self.builder.finalize(requires_grad=False)
 
         self.model.soft_contact_ke = self.soft_contact_ke
@@ -464,42 +555,31 @@ class Example:
 
          #we are hard coding keypoints here
 
-        # self.keypoint_positions = {
-        #     'top_left': (31, 7 + self.transform_down, 60),
-        #     # 'top_left': (26, 10, 54),
-        #     'top_right': (-29, 7 + self.transform_down, 60),
-        #     # 'top_right': (-26, 10, 55),
-        #     'left_shoulder': (15, 7 + self.transform_down, 78),
-        #     'right_shoulder': (-18, 7 + self.transform_down, 80),
-        #     'bottom_left': (15, 7 + self.transform_down, 20),
-        #     'bottom_right': (-18, 7 + self.transform_down, 20),
-        # }
-
         self.keypoint_positions = {
-            'top_left': (33, 0.7, 61),
-            # 'top_left': (26, 10, 54),
-            'top_right': (-33, 0.7, 61),
-            # 'top_right': (-26, 10, 55),
-            'left_shoulder': (12, 0.7, 64),
-            'right_shoulder': (-12, 0.7, 64),
-            'bottom_left': (12, 0.7, 39),
-            'bottom_right': (-10, 0.7, 39),
+            # 'top_left': (37, 1.0, 40),
+            # # 'top_left': (26, 10, 54),
+            # 'top_right': (-37, 1.0, 40),
+            # # 'top_right': (-26, 10, 55),
+            # 'left_shoulder': (14, 1.0, 69),
+            # 'right_shoulder': (-14, 1.0, 69),
+            # 'bottom_left': (13, 1.0, 30),
+            # 'bottom_right': (-13, 1.0, 30),
         }
 
         self.keypoint_vertices = []
         self.closest_mesh_positions = []
 
         # initialize robot solver
-        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
+        self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.num_substeps)
         self.set_up_control()
 
-        self.cloth_solver: VBDSolver | None = None
+        self.cloth_solver: SolverVBD | None = None
         if self.add_cloth:
             # initialize cloth solver
             #   set edge rest angle to zero to disable bending, this is currently a walkaround to make VBDSolver stable
             #   TODO: fix VBDSolver's bending issue
             self.model.edge_rest_angle.zero_()
-            self.cloth_solver = VBDSolver(
+            self.cloth_solver = SolverVBD(
                 self.model,
                 iterations=self.iterations,
                 self_contact_radius=self.self_contact_radius,
@@ -513,7 +593,7 @@ class Example:
 
 
         if self.stage_path is not None:
-            self.renderer = newton.utils.SimRendererUsd(
+            self.renderer = newton.viewer.RendererUsd(
                 stage=self.stage_path,
                 model=self.model,
                 scaling=0.05, #0.05 originally
@@ -523,9 +603,9 @@ class Example:
                 # far_plane=100.0,
                 # enable_backface_culling=False,
             )
-
         else:
             self.renderer = None
+    
 
         # graph capture
         if self.add_cloth:
@@ -549,7 +629,238 @@ class Example:
             self.keypoint_vertices.append(closest_vertex)
             self.closest_mesh_positions.append(particles[closest_vertex])
 
-            print(f"Closest vertex to {k} at position {pos} is vertex {closest_vertex} at pos {particles[closest_vertex]} with distance {closest_distance:.4f}")
+            print(
+                f"Closest vertex to \033[94m{k}\033[0m at position \033[94m{pos}\033[0m "
+                f"is vertex {closest_vertex} at pos \033[94m{particles[closest_vertex]}\033[0m "
+                f"with distance {closest_distance:.4f}")
+
+    def center_cloth(self, mesh_points):
+        mesh_points_np = np.array(mesh_points)
+
+        max_x = mesh_points_np[:, 0].max()
+        min_x = mesh_points_np[:, 0].min()
+
+        #keep width less than 80 cm, for now...
+        self.scaled_width = min(80 / (max_x - min_x), 1.0)
+        # self.cloth_particle_radius *= 1/self.scaled_width
+
+        print(f"scaling cloth by {self.scaled_width}")
+        print(f"cloth particle radius: {self.cloth_particle_radius}")
+
+        mesh_points_np *= self.scaled_width
+
+        self.mean_x = mesh_points_np[:, 0].mean().copy()
+        # you need this because not even distribution
+        self.mean_y = mesh_points_np[:, 1].mean().copy()
+        self.mean_z = mesh_points_np[:, 2].mean().copy()
+
+        self.min_y = mesh_points_np[:, 1].min().copy()
+        self.max_y = mesh_points_np[:, 1].max().copy()
+
+        self.max_z = mesh_points_np[:, 2].max().copy()
+        self.min_z = mesh_points_np[:, 2].min().copy()
+
+        self.max_x = mesh_points_np[:, 0].max().copy()
+        self.min_x = mesh_points_np[:, 0].min().copy()
+
+        print(f"Cloth X range: {self.min_x} to {self.max_x}")
+        print(f"Cloth Y range: {self.min_y} to {self.max_y}")
+        print(f"Cloth Z range: {self.min_z} to {self.max_z}")
+
+    def v_id_map(self,vertices):
+        v_map = [None] * len(vertices)
+        v_map[0] = 0
+        for i in range(1, len(vertices)):
+            if all(vertices[i - 1] == vertices[i]):   # duplicate vertex
+                v_map[i] = v_map[i-1]
+            else:
+                v_map[i] = v_map[i-1] + 1           # new vertex
+        return v_map
+    
+    def load_keypoints_from_segmentation(self, meshpoints, indices):
+        index_mapping = {} #maps from vertex index to label
+        label_mapping = {} #maps from label to list of vertex indices
+
+        #parse the segmentation txt file
+        with open(os.path.join(self.cloth_path, f"{self.cloth_name}_sim_segmentation.txt")) as f:
+            for lineno, line in enumerate(f, start=1):  # line numbers start at 1, lineno -1 = vertex index
+                labels = line.strip().split(",")
+                for label in labels:
+                    index_mapping[lineno-1] = label
+                    if label in label_mapping:
+                        label_mapping[label].append(lineno-1)
+                    else:
+                        label_mapping[label] = [lineno]
+
+        #position invariant label mapping
+        self.pinv_label_mapping = {}
+
+        
+        for label, indices in label_mapping.items():
+            #we need to find the particle index matching the segmentation point in the cloth
+            # remapped_indices = [i for i, actual in enumerate(self.v_map) if actual in indices]
+
+            #ok if we did the mesh_points duplicate removal before, then we can just use the indices directly
+            label_positions = [meshpoints[i] for i in indices]
+            label_positions = np.array(label_positions)
+            
+            self.pinv_label_mapping[label] = []
+
+            # if "stitch" in label:
+            #     self.renderer.render_points(
+            #         points=[wp.vec3(v) for v in label_positions],
+            #         name=label,
+            #         colors=(1, 0, 0),
+            #         radius=0.7,
+            #         as_spheres=True
+            #     )
+
+            if "sleeve" in label and ("right" in label or "left" in label):
+                # self.renderer.render_points(
+                #     points=[wp.vec3(v) for v in label_positions],
+                #     name=label,
+                #     colors=(0, 1, 1),
+                #     radius=0.7,
+                #     as_spheres=True
+                # )
+
+                # 1. Center points
+                X_centered = label_positions - label_positions.mean(axis=0)
+
+                # 2. Compute PCA
+                pca = PCA(n_components=3)
+                pca.fit(X_centered)
+                sleeve_axis = pca.components_[0]  # first principal component = sleeve axis
+
+                # 3. Project points along the axis
+                projections = X_centered.dot(sleeve_axis)  # scalar positions along axis
+
+                # 4. Find endpoints along the sleeve
+                num_endpoints = max(40, int(len(label_positions) * 0.03))
+                end_indices = np.argsort(projections)[:num_endpoints]  # last 10 = largest
+                sleeve_endpoints =  label_positions[end_indices]
+
+                sleeve_max_y_idx = np.argmax(sleeve_endpoints[:, 1])
+                sleeve_max_y_point = sleeve_endpoints[sleeve_max_y_idx]
+
+                # end_sleeves = [label_positions[i] for i in projections]
+
+                tree = KDTree(meshpoints)
+                dist, max_y_idx = tree.query(sleeve_max_y_point)
+
+                if "right" in label:
+                    self.right_sleeve_end_idx = max_y_idx
+                elif "left" in label:
+                    self.left_sleeve_end_idx = max_y_idx
+
+                # self.renderer.render_points(
+                #     points=[wp.vec3(v) for v in sleeves],
+                #     name="end_sleeves_" + label,
+                #     colors=(0, 1, 0),
+                #     radius=0.7,
+                #     as_spheres=True
+                # )
+
+
+
+
+        
+        print("done with loading segmentation")
+
+
+    def render_stitches(self):
+        for label, v_indices in self.pinv_label_mapping.items():
+            self.render_points(
+                points=[self.state_0.particle_q.numpy()[i] for i in v_indices],
+                name=label,
+                colors=(1, 0, 0),
+                radius=0.7,
+                as_spheres=True
+            )
+
+    def find_keypoints(self):
+        """
+        heuristic:
+        left/right shoulder: (x_waist, ~max_z)
+        bottom left/right: (x_waist, ~min_z)
+        top left/right: (x', ~max_z)
+        """
+
+        clothname = self.cloth_name
+
+        try: 
+            with open(newton.examples.get_asset(os.path.join("/scratch/joshuaya/GarmentCodeData/garments_5000_1", "default_body", clothname, f"{clothname}_design_params.yaml"))) as f:
+                design = yaml.safe_load(f)["design"]
+                # print(design)
+        except Exception as e:
+            print(f"Error loading design parameters: {e}")
+
+        try:
+            with open(newton.examples.get_asset(os.path.join("/scratch/joshuaya/GarmentCodeData/garments_5000_1", "default_body", clothname, f"{clothname}_body_measurements.yaml"))) as f:
+                body = yaml.safe_load(f)["body"]
+        except Exception as e:
+            print(f"Error loading body measurements: {e}")
+
+        shoulder_width = body["shoulder_w"] * self.scaled_width
+
+        # Index into sleeve parameters
+        sleeve_length = design["sleeve"]["length"]["v"] * body["arm_length"] * 0.7 * self.scaled_width
+        print(sleeve_length)
+        sleeve_angle = design["sleeve"]["sleeve_angle"]["v"] #degrees
+        print(sleeve_angle)
+
+        # Waist parameters
+        waist_width = design["waistband"]["waist"]["v"] * body["waist_line"] * 0.9 * self.scaled_width
+
+        shirt_length = design["shirt"]["length"]["v"] * body["waist_line"] * 0.9 * self.scaled_width
+        shirt_length = body["waist_over_bust_line"] * self.scaled_width
+
+        # shirt_length = body["vert_bust_line"] + (body["waist_line"] - body["bust_line"])
+
+        print(self.cloth_name)
+
+        print(f"Sleeve length: {sleeve_length}, sleeve_angle: {sleeve_angle}, waist_width: {waist_width}, shirt_length: {shirt_length}")
+
+        particles = self.state_0.particle_q.numpy()
+
+        max_z = float('-inf')
+        min_z = float('inf')
+
+        max_x = float('-inf')
+        min_x = float('inf')
+
+        for i, vertex in enumerate(particles):
+            max_z = max(max_z, vertex[2])
+            min_z = min(min_z, vertex[2])
+            max_x = max(max_x, vertex[0])
+            min_x = min(min_x, vertex[0])
+
+        print(f"Max Z: {max_z}, Min Z: {min_z}, Max X: {max_x}, Min X: {min_x}")
+
+        # particles = self.state_0.particle_q.numpy()
+
+        # closest_distance = float('inf')
+
+        # for i, vertex in enumerate(particles):
+        #     distance = wp.length(vertex[2] - min_z)
+        #     if abs(distance) < closest_distance:
+        #         closest_distance = abs(distance)
+        #         closest_vertex = i
+
+        self.keypoint_positions["left_shoulder"] = (shoulder_width/2, 0.0, max_z -4)
+        self.keypoint_positions["right_shoulder"] = (-shoulder_width/2, 0.0, max_z -4)
+
+        self.keypoint_positions["left_shoulder"] = (shoulder_width/2, 0.0, max_z -4)
+        self.keypoint_positions["left_shoulder"] = (shoulder_width/2, 0.0, max_z -4)
+
+        self.keypoint_positions["bottom_left"] = (waist_width/2, 0.0, max_z - shirt_length)
+        self.keypoint_positions["bottom_right"] = (-waist_width/2, 0.0, max_z - shirt_length)
+
+        # self.keypoint_positions["top_left"] = ((waist_width/2 + np.cos(np.radians(sleeve_angle)) * sleeve_length), 0.0 , max_z - np.cos(np.sin(sleeve_angle)) * sleeve_length)
+        # self.keypoint_positions["top_right"] = (-(waist_width/2 + np.cos(np.radians(sleeve_angle)) * sleeve_length), 0.0 , max_z - np.cos(np.sin(sleeve_angle)) * sleeve_length)
+
+        self.keypoint_positions["top_left"] = particles[self.left_sleeve_end_idx]
+        self.keypoint_positions["top_right"] = particles[self.right_sleeve_end_idx]
 
     def get_current_keypoint_positions(self):
         keypoint_names = list(self.keypoint_positions.keys())
@@ -571,14 +882,27 @@ class Example:
 
             positions.append(wp.vec3(*pos))
             # self.renderer.render_sphere(name=f"sphere {index}", pos=pos, rot=wp.quat_identity(), radius=1.5, color=(0, 0, 1))
-
+        
+        guessed = []
+        for k,pos in self.keypoint_positions.items():
+            guessed.append(wp.vec3(*pos))
+        
+        self.renderer.render_points(
+            points= guessed,
+            name=f"guessed_data_keypoints",
+            colors=(1, 0, 0),
+            radius=1.5,
+            as_spheres=True
+        )
+        
         self.renderer.render_points(
             points= positions,
-            name=f"data_keypoints",
+            name=f"closest_data_keypoints",
             colors=(0, 0, 1),
             radius=1.0,
             as_spheres=True
         )
+
 
     def set_up_control(self): #this function essentially sets up control for the endeffector position and orientation 
         wp.set_module_options({"enable_backward": True})
@@ -619,15 +943,6 @@ class Example:
         self.initial_pose_left = self.model.joint_q.numpy()[9:18]
 
     def capture_cuda_graph(self):
-        if self.cuda_graph is None:
-            # Initial graph launch, load modules (necessary for drivers prior to CUDA 12.3)
-            wp.load_module(newton.solvers.euler.kernels, device=wp.get_device())
-            wp.load_module(newton.sim.articulation, device=wp.get_device())
-            wp.set_module_options({"block_dim": 16}, newton.geometry.kernels)
-            wp.load_module(newton.geometry.kernels, device=wp.get_device())
-            wp.set_module_options({"block_dim": 256}, newton.solvers.vbd.solver_vbd)
-            wp.load_module(newton.solvers.vbd.solver_vbd, device=wp.get_device())
-
         if self.use_cuda_graph:
             with wp.ScopedCapture() as capture:
                 self.integrate_frame()
@@ -635,7 +950,7 @@ class Example:
             self.cuda_graph = capture.graph
 
     def create_articulation(self, builder):
-        asset_path = newton.utils.download_asset("franka_description")
+        asset_path = newton.utils.download_asset("franka_emika_panda")
 
         shape_cfg = ModelBuilder.ShapeConfig()
         shape_cfg.mu = self.robot_friction
@@ -644,11 +959,11 @@ class Example:
 
         #Robot 1 (Right robot) - joints 0-8
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(
-                (-(self.table_length/2 + 17), -20, 50),
+                (-(self.table_length/2 + 15), -20, -5),
                 # (-0.5, -0.2, 0.5),
                 wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),
             ),
@@ -673,11 +988,11 @@ class Example:
 
         # Robot 2 (Left robot) - joints 9-17
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(
-                ((self.table_length/2 + 17), -20, 50), #remember that the base of the robot has some length
+                ((self.table_length/2 + 15), -20, -5), #remember that the base of the robot has some length
                 # (-0.5, -0.2, 0.5),
                 # wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),
                 wp.quat_rpy(math.pi * 0.5, 0.0, math.pi), #z x y
@@ -690,27 +1005,29 @@ class Example:
         )
         # builder.joint_q[9:15] = [0.0, 0.0, 0.0, -1.5695, 0.0, 2.5307] # yellow joint | green joint are the ones being controlled
 
-        builder.joint_q = [
-            -0.18053661,
-         -0.8374746,  
-          0.05536749, 
-          -2.7866921,   
-          0.03760305, 
-          2.5249953, 
-          0.17684303,  
-          2.0707765,
-           2.073893,
+        # builder.joint_q = [
+        #     -0.18053661,
+        #  -0.7374746,
+        #     0.05536749, 
+        #   -2.5866921,   
+        #   0.03760305, 
+        #   2.5249953, 
+        #   0.17684303,  
+        #   2.0707765,
+        #    2.073893,
 
-           0.153661,
-         -0.7374746,  
-          0.05536749, 
-          -2.7866921,   
-          0.03760305, 
-          2.5249953, 
-          3.31684303,  
-          2.0707765,
-           2.073893, 
-        ]
+        #    0.153661,
+        #  -0.7374746,  
+        #   0.05536749, 
+        #   -2.5866921,   
+        #   0.03760305, 
+        #   2.5249953, 
+        #   3.31684303,  
+        #   2.0707765,
+        #    2.073893, 
+        # ]
+
+        builder.joint_q = [-0.44690463, -0.16360998, 0.0331634, -1.9243704, 0.00629504, 1.7765778, 0.35964075, 0.12428027, 0.13249618, 0.45105037, -0.12774606, -0.0442286, -1.8778946, -0.0152316, 1.7634982, 4.319466, 0.12590145, 0.130876181]
 
         self.robot2_joint_start = self.robot1_joint_count  # Should be 9
         self.robot2_joint_count = builder.joint_dof_count - self.robot1_body_count  # Should be 9
@@ -726,7 +1043,7 @@ class Example:
         print(f"Total joints: {builder.joint_dof_count} (should be 18)")
         print(f"Total bodies: {builder.body_count} (should be 18)")
 
-        self.clamp_close_activation_val = 0.00
+        self.clamp_close_activation_val = 0.0
         self.clamp_open_activation_val = 0.8
 
         self.robot1_key_poses = np.empty((0, 9))
@@ -789,10 +1106,10 @@ class Example:
     
     def generate_action_sequence(self):
         current_cloth_keypoints = self.get_current_keypoint_positions()
-        for key,item in current_cloth_keypoints.items():
-            current_cloth_keypoints[key][1] -= 0.9 #move down slightly
-            if ("shoulder" in key):
-               current_cloth_keypoints[key][1] -= 0.3 #move even more 
+        # for key,item in current_cloth_keypoints.items():
+        #     current_cloth_keypoints[key][1] -= 0.5 #move down slightly
+        #     if ("shoulder" in key):
+        #        current_cloth_keypoints[key][1] -= 0.9 #move even more 
 
         action_mappings = self.state_machine(current_cloth_keypoints) #can be multiple 
 
@@ -811,8 +1128,8 @@ class Example:
         for action_string in action_mappings.keys():
             self.actions_executed.append(action_string)
                 
-        for action_string in action_mappings.keys():
-            print(f"\033[91m Executing Action: {action_string} \033[0m")
+        # for action_string in action_mappings.keys():
+            # print(f"\033[91m Executing Action: {action_string}  \033[0m")
 
         for action_string, action in action_mappings.items():
             #determine whether this is for left or right side
@@ -856,10 +1173,10 @@ class Example:
         robot2_last_time = self.robot2_key_poses_time[-1] if len(self.robot2_key_poses_time) > 0 else None
 
         current_cloth_keypoints = self.get_current_keypoint_positions()
-        for key,item in current_cloth_keypoints.items():
-            current_cloth_keypoints[key][1] -= 0.9 #move down slightly
-            if ("shoulder" in key):
-               current_cloth_keypoints[key][1] -= 0.3 #move even more 
+        # for key,item in current_cloth_keypoints.items():
+        #     current_cloth_keypoints[key][1] -= 0.9 #move down slightly
+        #     if ("shoulder" in key):
+        #        current_cloth_keypoints[key][1] -= 0.3 #move even more 
         
         self.check_folded_arms(current_cloth_keypoints)
 
@@ -868,6 +1185,7 @@ class Example:
             # zero_velocities = np.zeros(self.model.joint_dof_count, dtype=np.float32)
             # self.robot_target_joint_qd.assign(zero_velocities)
             self.generate_action_sequence() 
+            self.is_right_arm_folded = True
         
         robot1_current_interval = np.searchsorted(self.robot1_key_poses_time, self.sim_time)
         if robot1_current_interval >= len(self.robot1_targets):
@@ -880,6 +1198,7 @@ class Example:
         if robot2_last_time is None:
             print("Left Robot: No more Actions to Execute! Generate More ")
             self.generate_action_sequence()
+            self.is_left_arm_folded = True
 
         robot2_current_interval = np.searchsorted(self.robot2_key_poses_time, self.sim_time)
         if robot2_current_interval >= len(self.robot2_targets):
@@ -973,8 +1292,8 @@ class Example:
         delta_q_robot1 = robot1_J_inv @ robot1_delta_target + N @ delta_q_null
 
         # Apply gripper finger control
-        delta_q_robot1[7] = self.robot1_target[-1] * 6 - q_robot1[7]
-        delta_q_robot1[8] = self.robot1_target[-1] * 6 - q_robot1[8]
+        delta_q_robot1[7] = self.robot1_target[-1] * 3.5 - q_robot1[7]
+        delta_q_robot1[8] = self.robot1_target[-1] * 3.5 - q_robot1[8]
 
         full_delta_q[0:9] = delta_q_robot1
 
@@ -1006,8 +1325,8 @@ class Example:
         delta_q_robot2 = robot2_J_inv @ robot2_delta_target + N @ delta_q_null
 
         # Apply gripper finger control
-        delta_q_robot2[7] = self.robot2_target[-1] * 6 - q_robot2[7]
-        delta_q_robot2[8] = self.robot2_target[-1] * 6 - q_robot2[8]
+        delta_q_robot2[7] = self.robot2_target[-1] * 3.5 - q_robot2[7]
+        delta_q_robot2[8] = self.robot2_target[-1] * 3.5 - q_robot2[8]
 
         full_delta_q[9:18] = delta_q_robot2
         
@@ -1073,11 +1392,17 @@ class Example:
 
             if len(self.keypoint_vertices) >0:
                 self.render_keypoints()
+            
+            # if len(self.pinv_label_mapping) >0:
+                # self.render_stitches()
+            
             self.renderer.end_frame()
 
             # if self.renderer:
             #     print(f"Saving USD stage... {frame_idx}")
             #     self.renderer.save()
+    
+
     
     def check_folded_arms(self, keypoint_positions):
         top_midpoint = (keypoint_positions['top_right'] + keypoint_positions['top_left'])/2
@@ -1100,6 +1425,51 @@ class Example:
 
         right_should_arm_double_fold = keypoint_positions['bottom_right'] + (keypoint_positions['right_shoulder'] - right_arm_place_point) * 0.8
         left_should_arm_double_fold = keypoint_positions['bottom_left'] + (keypoint_positions['left_shoulder'] - left_arm_place_point) * 0.8
+
+        # Compute distance between arm placement points
+
+        # Minimum distance in cm
+        print(f"Right Arm Place Point: {right_arm_place_point}, Left Arm Place Point: {left_arm_place_point}")
+        # print(self.state_0.joint_qd)
+
+        # the placement points cross (right is +x, left is -x)... (right is supposed to be -x, left is +x)
+        #we enforce min_dist
+        min_dist = 12.0
+        if (right_arm_place_point[0] > left_arm_place_point[0]):
+            right_arm_place_point[0] = min(right_arm_place_point[0], -min_dist/2)
+            left_arm_place_point[0] = max(left_arm_place_point[0], min_dist/2)
+
+        right_arm_place_point[2] = max(right_arm_place_point[2], float(-self.mean_z + self.min_z) + 2)
+        left_arm_place_point[2] = max(left_arm_place_point[2], float(-self.mean_z + self.min_z) + 2)
+
+        print(f"Right Arm Place Point: {right_arm_place_point}, Left Arm Place Point: {left_arm_place_point}")
+        
+        bottom_left_adjusted = keypoint_positions['bottom_left'].clone()
+        bottom_right_adjusted = keypoint_positions['bottom_right'].clone()
+        bottom_left_adjusted[0] = max(bottom_left_adjusted[0], min_dist/2)
+        bottom_right_adjusted[0] = min(bottom_right_adjusted[0], -min_dist/2)
+
+        #its not folding low enough...
+        bottom_left_adjusted[2] = min(bottom_left_adjusted[2], float(-self.mean_z + self.min_z))
+        bottom_right_adjusted[2] = min(bottom_right_adjusted[2], float(-self.mean_z + self.min_z))
+
+        # bottom_left_adjusted[2] = max(bottom_left_adjusted[2], float(self.min_z + 2))
+        # bottom_right_adjusted[2] = max(bottom_right_adjusted[2], float(self.min_z + 2))
+
+        top_right_adjusted = keypoint_positions['top_right'].clone()
+        top_left_adjusted = keypoint_positions['top_left'].clone()
+        top_right_adjusted[1] = -0.5
+        top_left_adjusted[1] = -0.5
+
+        #well one, the 
+
+        right_shoulder_adjusted = keypoint_positions['right_shoulder'].clone()
+        right_shoulder_adjusted[0] = min(right_shoulder_adjusted[0], -min_dist/2)
+        right_shoulder_adjusted[1] = -0.2
+
+        left_shoulder_adjusted = keypoint_positions['left_shoulder'].clone()
+        left_shoulder_adjusted[0] = max(left_shoulder_adjusted[0], min_dist/2)
+        left_shoulder_adjusted[1] = -0.2
 
         self.renderer.render_sphere(name="top", pos=wp.vec3(*top_midpoint.tolist()), rot=wp.quat_identity(), radius=1.0, color=(0, 1, 0), visible=True) 
         self.renderer.render_sphere(name="bottom", pos=wp.vec3(*bottom_midpoint.tolist()), rot=wp.quat_identity(), radius=1.0, color=(0, 1, 0)) 
@@ -1134,47 +1504,49 @@ class Example:
 
     
         if not self.is_right_arm_folded: 
-            self.is_right_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1] > 0
+            # self.is_right_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_right'] - keypoint_positions['right_shoulder'])[1] > 0
 
             if (self.is_right_arm_folded):
                 print(f"\033[91m Right Arm is Folded \033[0m")
 
         if not self.is_left_arm_folded:
-            self.is_left_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1] < 0
+            # self.is_left_arm_folded = np.cross(top_midpoint - bottom_midpoint, keypoint_positions['top_left'] - keypoint_positions['left_shoulder'])[1] < 0
             
             if (self.is_left_arm_folded):
                 print(f"\033[91m Left Arm is Folded \033[0m")
 
-        return top_midpoint, bottom_midpoint, right_arm_place_point, left_arm_place_point, right_should_arm_double_fold, left_should_arm_double_fold
+        return top_midpoint, bottom_midpoint, right_arm_place_point, left_arm_place_point, right_should_arm_double_fold, left_should_arm_double_fold, bottom_right_adjusted, bottom_left_adjusted, right_shoulder_adjusted, left_shoulder_adjusted, top_right_adjusted, top_left_adjusted
 
         #If the right arm is really on the right
 
     
     def state_machine(self, keypoint_positions):
-        top_midpoint, bottom_midpoint, right_arm_place_point, left_arm_place_point, right_should_arm_double_fold, left_should_arm_double_fold = self.check_folded_arms(keypoint_positions)
-        
+        top_midpoint, bottom_midpoint, right_arm_place_point, left_arm_place_point, right_should_arm_double_fold, left_should_arm_double_fold, bottom_right_adjusted, bottom_left_adjusted, right_shoulder_adjusted, left_shoulder_adjusted, top_right_adjusted, top_left_adjusted = self.check_folded_arms(keypoint_positions)
+
         action = []
 
         # is_right_arm_folded = True
         # is_left_arm_folded = True
 
         if not self.is_right_arm_folded and not self.is_left_arm_folded:
-             return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['top_right'], right_arm_place_point, 24.0 - 10.0
+            print(f"\033[91m Executing Action: 'Fold Right Arm' from {top_right_adjusted} to {right_arm_place_point}  \033[0m")
+            print(f"\033[91m Executing Action: 'Fold Left Arm' from {top_left_adjusted} to {left_arm_place_point}  \033[0m")
+            return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
+                top_right_adjusted, right_arm_place_point, is_right=True, prepick_height=20.0 - 10.0
             )], 
             "Fold Left Arm": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['top_left'], left_arm_place_point, 24.0 - 10.0
+                top_left_adjusted, left_arm_place_point, is_right=False, prepick_height=20.0 - 10.0
             )
             ]}
         if not self.is_right_arm_folded:
             # return [{"pick":keypoint_positions['top_right'], "place":right_arm_place_point}]
             return {"Fold Right Arm": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['top_right'], right_arm_place_point, 24.0 - 10.0
+                top_right_adjusted, right_arm_place_point, is_right=True, prepick_height=20.0 - 10.0
             )]}
         elif not self.is_left_arm_folded:
             #  return [{"pick":keypoint_positions['top_left'], "place":left_arm_place_point}]
             return {"Fold Left Arm": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['top_left'], left_arm_place_point, 24.0 - 10.0
+                top_left_adjusted, left_arm_place_point, is_right=False, prepick_height=20.0 - 10.0
             )]}
         elif self.is_right_arm_folded and self.is_left_arm_folded:
             # return [{"pick":keypoint_positions['bottom_left'], "place":left_should_arm_double_fold},
@@ -1182,16 +1554,16 @@ class Example:
 
             # return [{"place":keypoint_positions['bottom_left'], "pick":keypoint_positions['left_shoulder']},
             #       {"place":keypoint_positions['bottom_right'], "pick":keypoint_positions['right_shoulder']}]
-
-            return { "Fold Cloth Top to Bottom: Left side": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['left_shoulder'], keypoint_positions['bottom_left'], 35.0 - 10.0
-            )], "Fold Cloth Top to Bottom: Right side": [self.action_primitive_maker.pick_and_place_primitive(
-                keypoint_positions['right_shoulder'], keypoint_positions['bottom_right'], 35.0 - 10.0
+            print(f"\033[91m Executing Action: 'Top to Bottom Right side' from {right_shoulder_adjusted} to {bottom_right_adjusted}  \033[0m")
+            print(f"\033[91m Executing Action: 'Top to Bottom Left side' from {left_shoulder_adjusted} to {bottom_left_adjusted}  \033[0m")
+            return {"Fold Cloth Top to Bottom: Right side": [self.action_primitive_maker.pick_and_place_primitive(
+                right_shoulder_adjusted, bottom_right_adjusted, is_right=True, prepick_height=15.0 - 10.0, lift_height=28.0 - 10.0
+            )], "Fold Cloth Top to Bottom: Left side": [self.action_primitive_maker.pick_and_place_primitive(
+                left_shoulder_adjusted, bottom_left_adjusted, is_right=False, prepick_height=15.0 - 10.0, lift_height=28.0 - 10.0
             )]}
 
         print("State machine did not find any actions to generate, heuristic is not tuned ")
-        return {}
-            # print("left and right arm are folded")
+        return {}            # print("left and right arm are folded")
             # action = [{"place":keypoint_positions['left_shoulder'], "pick":keypoint_positions['bottom_left']}, 
             #     {"place":keypoint_positions['right_shoulder'], "pick":keypoint_positions['bottom_right']},]
     
@@ -1221,6 +1593,7 @@ class Example:
         )
 
 if __name__ == "__main__":#
+    
     import argparse
 
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -1228,7 +1601,7 @@ if __name__ == "__main__":#
     parser.add_argument(
         "--stage-path",
         type=lambda x: None if x == "None" else str(x),
-        default="example_robot_manipulating_cloth.usd",
+        default="example_robot_manipulating_cloth_heuristic.usd",
         help="Path to the output USD file.",
     )
     parser.add_argument(
@@ -1238,17 +1611,37 @@ if __name__ == "__main__":#
         help="Total number of frames. If None, the number of frames will be determined automatically.",
     )
 
+    parser.add_argument(
+        "--cloth-name",
+        type=lambda x: None if x == "None" else str(x),
+        default=None,
+        help="Name of the cloth to manipulate.",
+    )
+
+    # self.cloth_name = "rand_0DGH540E96"
+    # self.cloth_name = "rand_1NE1D935VE" #has a skirt not usable
+    # self.cloth_name = "rand_05H6WP8PJX"
+    # self.cloth_name = "rand_5HJO6RALMU"
+    # self.cloth_name = "rand_GHGGX2L06M" #assymteirc
+    # self.cloth_name = "rand_LKC1OG530J"
+    # self.cloth_name = "rand_ZY50R49CHY"
+    # self.cloth_name = "rand_0RB48NAGMQ"
+
+
     args = parser.parse_known_args()[0]
 
-    print(f"Running example with device: {args.device}, stage path: {args.stage_path}, num frames: {args.num_frames}")
+    print(f"Running example with device: {args.device}, stage path: {args.stage_path}, num frames: {args.num_frames}, cloth name {args.cloth_name}")
 
     with wp.ScopedDevice(args.device):
-        example = Example(stage_path=args.stage_path, num_frames=args.num_frames)
+        example = Example(stage_path=args.stage_path, num_frames=args.num_frames, cloth_name=args.cloth_name, device=args.device)
 
         for frame_idx in range(example.num_frames):
             example.step()
 
+            # print(f"joint_q at frame {frame_idx}: {example.state_0.joint_q.numpy()}")
+
             if (frame_idx == 49):
+                example.find_keypoints()
                 example.find_closest_mesh_vertices()
 
             if example.cloth_solver and not (frame_idx % 10):
@@ -1263,3 +1656,4 @@ if __name__ == "__main__":#
         if example.renderer:
             print("Saving USD stage...")
             example.renderer.save()
+

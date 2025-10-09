@@ -32,15 +32,12 @@ import warp as wp
 from pxr import Usd, UsdGeom
 
 import newton
+from newton import ik
 import newton.examples
-import newton.geometry.kernels
-import newton.sim.articulation
-import newton.solvers.euler.kernels
-import newton.solvers.vbd.solver_vbd
 import newton.utils
-from newton.sim import Model, ModelBuilder, State, eval_fk
-from newton.solvers import FeatherstoneSolver, VBDSolver, XPBDSolver
-from newton.solvers.featherstone.kernels import transform_twist
+from newton import Model, ModelBuilder, State, eval_fk
+from newton.solvers import SolverFeatherstone, SolverVBD
+from newton.utils import transform_twist
 
 
 def allclose(a: wp.vec3, b: wp.vec3, rtol=1e-5, atol=1e-8):
@@ -143,12 +140,7 @@ def compute_body_jacobian(
     body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
     tape = wp.Tape()
     with tape:
-        eval_fk(
-            model,
-            joint_q,
-            joint_qd,
-            out_state,
-        )
+        eval_fk(model, joint_q, joint_qd, out_state)
         wp.launch(compute_body_out, 1, inputs=[out_state.body_qd if velocity else out_state.body_q], outputs=[body_out])
 
     def onehot(i):
@@ -227,7 +219,7 @@ class Example:
 
         # add a table
         self.builder.add_shape_box(-1, wp.transform(wp.vec3(0, 0, 50), wp.quat_identity()), hx=40, hy=10, hz=40)
-        
+
         # add the T-shirt
         usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
         usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
@@ -258,6 +250,78 @@ class Example:
         self.model.soft_contact_kd = self.soft_contact_kd
         self.model.soft_contact_mu = self.self_contact_friction
 
+          # ------------------------------------------------------------------
+        # IK setup 
+        # ------------------------------------------------------------------
+        # residual layout, for one end-effector:
+        # [0..2]  : position (3)
+        # [3..5]  : rotation (3)
+        # [6..]   : joint limits (joint_coord_count)
+
+        total_residuals = 3 + 3 + self.model.joint_coord_count
+
+        def _q2v3(q):
+            return wp.vec3(q[0], q[1], q[2])
+
+        def _q2v4(q):
+            return wp.vec4(q[0], q[1], q[2], q[3])
+
+        # target_pos = wp.array(_q2v3(self.targets[1, 1:4]), dtype=wp.vec3)
+        # target_rot = wp.array(_q2v4(self.targets[1, 4:8]), dtype=wp.vec4)
+
+        # print("Target pos:")
+        # print(target_pos)
+        # print("Target rot:")
+        # print(target_rot)
+
+        self.target = self.targets[0]
+
+        print(self.target)
+
+        # Position objective
+        self.pos_obj = ik.IKPositionObjective(
+            link_index=self.endeffector_id,
+            link_offset=wp.vec3(0.0, 0.0, 0.0),
+            target_positions=wp.array(self.target[1:4], dtype=wp.vec3),
+            n_problems=1,
+            total_residuals=total_residuals,
+            residual_offset=0,
+        )
+
+        # Rotation objective
+        self.rot_obj = ik.IKRotationObjective(
+            link_index=self.endeffector_id,
+            link_offset_rotation=wp.quat_identity(),
+            target_rotations= wp.array(self.target[4:8], dtype=wp.vec4),
+            n_problems=1,
+            total_residuals=total_residuals,
+            residual_offset=3,
+        )
+
+        # Joint limit objective
+        # self.obj_joint_limits = ik.IKJointLimitObjective(
+        #     joint_limit_lower=self.model.joint_limit_lower,
+        #     joint_limit_upper=self.model.joint_limit_upper,
+        #     n_problems=1,
+        #     total_residuals=total_residuals,
+        #     residual_offset=6,
+        #     weight=10.0,
+        # )
+
+        # Variables the solver will update
+        # self.joint_q = wp.array(self.model.joint_q, shape=(1, self.model.joint_coord_count))
+        copy = self.model.joint_q.numpy()
+        self.joint_q = wp.array([0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307, copy[6], copy[7], copy[8]], shape=(1, self.model.joint_coord_count), dtype=wp.float32)
+
+        self.ik_iters =10 
+        self.ik_solver = ik.IKSolver(
+            model=self.model,
+            joint_q=self.joint_q,
+            objectives=[self.pos_obj, self.rot_obj],
+            lambda_initial=0.1,
+            jacobian_mode=ik.IKJacobianMode.ANALYTIC,
+        )
+
         if num_frames is None:
             if self.add_robot:
                 episode_duration = np.sum(self.transition_duration)
@@ -280,32 +344,33 @@ class Example:
         self.control = self.model.control()
         self.contacts = self.model.collide(self.state_0)
 
+
         self.sim_time = 0.0
 
         # initialize robot solver
-        self.robot_solver = FeatherstoneSolver(self.model, update_mass_matrix_interval=self.num_substeps)
-        self.set_up_control()
+        self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.num_substeps)
+        # self.set_up_control()
 
-        self.cloth_solver: VBDSolver | XPBDSolver | None = None
+        self.cloth_solver: SolverVBD | None = None
         if self.add_cloth:
             # initialize cloth solver
-            #   set edge rest angle to zero to disable bending, this is currently a walkaround to make VBDSolver stable
-            #   TODO: fix VBDSolver's bending issue
+            #   set edge rest angle to zero to disable bending, this is currently a workaround to make SolverVBD stable
+            #   TODO: fix SolverVBD's bending issue
             self.model.edge_rest_angle.zero_()
-            self.cloth_solver = XPBDSolver(
+            self.cloth_solver = SolverVBD(
                 self.model,
                 iterations=self.iterations,
-                # self_contact_radius=self.self_contact_radius,
-                # self_contact_margin=self.self_contact_margin,
-                # handle_self_contact=True,
-                # vertex_collision_buffer_pre_alloc=32,
-                # edge_collision_buffer_pre_alloc=64,
-                # integrate_with_external_rigid_solver=True,
-                # collision_detection_interval=-1,
+                self_contact_radius=self.self_contact_radius,
+                self_contact_margin=self.self_contact_margin,
+                handle_self_contact=True,
+                vertex_collision_buffer_pre_alloc=32,
+                edge_collision_buffer_pre_alloc=64,
+                integrate_with_external_rigid_solver=True,
+                collision_detection_interval=-1,
             )
 
         if self.stage_path is not None:
-            self.renderer = newton.utils.SimRendererUsd(
+            self.renderer = newton.viewer.RendererUsd(
                 stage=self.stage_path,
                 model=self.model,
                 scaling=0.05,
@@ -360,15 +425,6 @@ class Example:
         self.initial_pose = self.model.joint_q.numpy()
 
     def capture_cuda_graph(self):
-        if self.cuda_graph is None:
-            # Initial graph launch, load modules (necessary for drivers prior to CUDA 12.3)
-            wp.load_module(newton.solvers.euler.kernels, device=wp.get_device())
-            wp.load_module(newton.sim.articulation, device=wp.get_device())
-            wp.set_module_options({"block_dim": 16}, newton.geometry.kernels)
-            wp.load_module(newton.geometry.kernels, device=wp.get_device())
-            wp.set_module_options({"block_dim": 256}, newton.solvers.vbd.solver_vbd)
-            wp.load_module(newton.solvers.vbd.solver_vbd, device=wp.get_device())
-
         if self.use_cuda_graph:
             with wp.ScopedCapture() as capture:
                 self.integrate_frame()
@@ -376,10 +432,10 @@ class Example:
             self.cuda_graph = capture.graph
 
     def create_articulation(self, builder):
-        asset_path = newton.utils.download_asset("franka_description")
+        asset_path = newton.utils.download_asset("franka_emika_panda")
 
         newton.utils.parse_urdf(
-            str(asset_path / "urdfs" / "fr3_franka_hand.urdf"),
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
             builder,
             up_axis=self.up_axis,
             xform=wp.transform(
@@ -449,7 +505,13 @@ class Example:
 
         self.robot_key_poses_time = np.cumsum(self.robot_key_poses[:, 0])
         self.endeffector_id = builder.body_count - 3
+        print(f"End effector id: {self.endeffector_id}")
+        # self.endeffector_id = 9
         self.endeffector_offset = wp.transform([0.0, 0.0, 22], wp.quat_identity())
+
+      
+
+
 
     def compute_body_jacobian(
         self,
@@ -495,56 +557,57 @@ class Example:
         current_interval = np.searchsorted(self.robot_key_poses_time, t_mod)
         self.target = self.targets[current_interval]
 
-        wp.launch(
-            compute_ee_delta,
-            dim=1,
-            inputs=[
-                state_in.body_q,
-                self.endeffector_offset,
-                self.endeffector_id,
-                self.bodies_per_env,
-                wp.transform(*self.target[:7]),
-            ],
-            outputs=[self.ee_delta],
-            # device = self.device
-        )
 
-        self.compute_body_jacobian(
-            self.model,
-            state_in.joint_q,
-            state_in.joint_qd,
-            include_rotation=include_rotation,
-        )
-        J = self.J_flat.numpy().reshape(-1, self.model.joint_dof_count)
-        delta_target = self.ee_delta.numpy()[0]
-        J_inv = np.linalg.pinv(J)
+        # wp.launch(
+        #     compute_ee_delta,
+        #     dim=1,
+        #     inputs=[
+        #         state_in.body_q,
+        #         self.endeffector_offset,
+        #         self.endeffector_id,
+        #         self.bodies_per_env,
+        #         wp.transform(*self.target[:7]),
+        #     ],
+        #     outputs=[self.ee_delta],
+        #     # device = self.device
+        # )
 
-        # 2. Compute null-space projector
-        #    I is size [num_joints x num_joints]
-        I = np.eye(J.shape[1], dtype=np.float32)
-        N = I - J_inv @ J
+        # self.compute_body_jacobian(
+        #     self.model,
+        #     state_in.joint_q,
+        #     state_in.joint_qd,
+        #     include_rotation=include_rotation,
+        # )
+        # J = self.J_flat.numpy().reshape(-1, self.model.joint_dof_count)
+        # delta_target = self.ee_delta.numpy()[0]
+        # J_inv = np.linalg.pinv(J)
 
-        q = state_in.joint_q.numpy()
+        # # 2. Compute null-space projector
+        # #    I is size [num_joints x num_joints]
+        # I = np.eye(J.shape[1], dtype=np.float32)
+        # N = I - J_inv @ J
 
-        # 3. Define a desired "elbow-up" reference posture
-        #    (For example, one that keeps joint 2 or 3 above a certain angle.)
-        #    Adjust indices and angles to your robot's kinematics.
-        q_des = q.copy()
-        q_des[1:] = self.initial_pose[1:]  # e.g., set elbow joint around 1 rad to keep it up
+        # q = state_in.joint_q.numpy()
 
-        # 4. Define a null-space velocity term pulling joints toward q_des
-        #    K_null is a small gain so it doesn't override main task
-        K_null = 1.0
-        delta_q_null = K_null * (q_des - q)
+        # # 3. Define a desired "elbow-up" reference posture
+        # #    (For example, one that keeps joint 2 or 3 above a certain angle.)
+        # #    Adjust indices and angles to your robot's kinematics.
+        # q_des = q.copy()
+        # q_des[1:] = self.initial_pose[1:]  # e.g., set elbow joint around 1 rad to keep it up
 
-        # 5. Combine primary task and null-space controller
-        delta_q = J_inv @ delta_target + N @ delta_q_null
+        # # 4. Define a null-space velocity term pulling joints toward q_des
+        # #    K_null is a small gain so it doesn't override main task
+        # K_null = 1.0
+        # delta_q_null = K_null * (q_des - q)
 
-        # Apply gripper finger control
-        delta_q[-2] = self.target[-1] * 4 - q[-2]
-        delta_q[-1] = self.target[-1] * 4 - q[-1]
+        # # 5. Combine primary task and null-space controller
+        # delta_q = J_inv @ delta_target + N @ delta_q_null
 
-        self.target_joint_qd.assign(delta_q)
+        # # Apply gripper finger control
+        # delta_q[-2] = self.target[-1] * 4 - q[-2]
+        # delta_q[-1] = self.target[-1] * 4 - q[-1]
+
+        # self.target_joint_qd.assign(delta_q)
 
     def step(self):
         self.generate_control_joint_qd(self.state_0)
@@ -569,7 +632,11 @@ class Example:
                 # Update the robot pose - this will modify state_0 and copy to state_1
                 self.model.shape_contact_pair_count = 0
 
-                self.state_0.joint_qd.assign(self.target_joint_qd)
+                # self.state_0.joint_qd.assign(self.target_joint_qd)
+                self.ik_solver.solve(iterations=self.ik_iters)
+                wp.copy(self.model.joint_q, self.joint_q.flatten())
+                # self.state_0.joint_q.assign(self.joint_q[0])
+
                 # Just update the forward kinematics to get body positions from joint coordinates
                 self.robot_solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
 
@@ -594,6 +661,7 @@ class Example:
 
         with wp.ScopedTimer("render", active=False):
             self.renderer.begin_frame(self.sim_time)
+            eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
             self.renderer.render(self.state_0)
             self.renderer.end_frame()
 
@@ -631,7 +699,7 @@ if __name__ == "__main__":
             example.step()
 
             if example.cloth_solver and not (frame_idx % 10):
-                # example.cloth_solver.rebuild_bvh(example.state_0)
+                example.cloth_solver.rebuild_bvh(example.state_0)
                 example.capture_cuda_graph()
 
             example.render()

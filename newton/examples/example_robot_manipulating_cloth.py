@@ -296,7 +296,7 @@ class Example:
             )
 
         if self.stage_path is not None:
-            self.renderer = newton.utils.SimRendererUsd(
+            self.renderer = newton.viewer.RendererUsd(
                 stage=self.stage_path,
                 model=self.model,
                 scaling=0.05,
