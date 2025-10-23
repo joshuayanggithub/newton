@@ -341,7 +341,7 @@ def init(parser=None):
     elif args.viewer == "usd":
         if args.output_path is None:
             raise ValueError("--output-path is required when using usd viewer")
-        viewer = newton.viewer.ViewerUSD(output_path=args.output_path, num_frames=args.num_frames)
+        viewer = newton.viewer.ViewerUSD(output_path=args.output_path, num_frames=args.num_frames, up_axis="Y")
     elif args.viewer == "rerun":
         viewer = newton.viewer.ViewerRerun()
     elif args.viewer == "null":
