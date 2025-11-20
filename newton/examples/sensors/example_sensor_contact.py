@@ -98,6 +98,7 @@ class Example:
         up_axis = newton.Axis.Z
 
         world_builder = newton.ModelBuilder(up_axis=up_axis)
+        newton.solvers.SolverMuJoCo.register_custom_attributes(world_builder)
         world_builder.add_mjcf(
             newton.examples.get_asset("nv_ant.xml"),
             ignore_names=["floor", "ground"],
@@ -111,10 +112,11 @@ class Example:
             up_axis=up_axis,
             xform=wp.transform((0.0, 0.0, 3.5), wp.quat_identity()),
             collapse_fixed_joints=COLLAPSE_FIXED_JOINTS,
+            parse_sites=False,  # AD: remove once asset is fixed
         )
 
         builder = newton.ModelBuilder()
-        builder.replicate(world_builder, self.num_worlds, spacing=(4.0, 4.0, 0.0))
+        builder.replicate(world_builder, self.num_worlds)
 
         builder.add_ground_plane()
         # stores contact info required by contact sensors
@@ -136,7 +138,7 @@ class Example:
             prune_noncolliding=True,
         )
 
-        self.solver = newton.solvers.SolverMuJoCo(self.model, njmax=100, ncon_per_world=100)
+        self.solver = newton.solvers.SolverMuJoCo(self.model, njmax=100, nconmax=100)
 
         self.viewer.set_model(self.model)
 
