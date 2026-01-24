@@ -547,16 +547,7 @@ class Example:
 
          #we are hard coding keypoints here
 
-        self.keypoint_positions = {
-            # 'top_left': (37, 1.0, 40),
-            # # 'top_left': (26, 10, 54),
-            # 'top_right': (-37, 1.0, 40),
-            # # 'top_right': (-26, 10, 55),
-            # 'left_shoulder': (14, 1.0, 69),
-            # 'right_shoulder': (-14, 1.0, 69),
-            # 'bottom_left': (13, 1.0, 30),
-            # 'bottom_right': (-13, 1.0, 30),
-        }
+        self.keypoint_positions = {}
 
         self.keypoint_vertices = []
         self.closest_mesh_positions = []
@@ -593,22 +584,6 @@ class Example:
 
         # Ensure FK evaluation (for non-MuJoCo solvers):
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
-
-
-        # if self.stage_path is not None:
-        #     self.renderer = newton.viewer.RendererUsd(
-        #         stage=self.stage_path,
-        #         model=self.model,
-        #         scaling=0.05, #0.05 originally
-        #         show_joints=False,
-        #         show_particles=True,
-        #         # near_plane=0.01,
-        #         # far_plane=100.0,
-        #         # enable_backface_culling=False,
-        #     )
-        # else:
-        #     self.renderer = None
-    
 
         # graph capture
         if self.add_cloth:
@@ -954,21 +929,31 @@ class Example:
         builder.default_shape_cfg = ModelBuilder.ShapeConfig()
 
         #Robot 1 (Right robot) - joints 0-8
-        builder.add_urdf(
-            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
+        builder.add_mjcf(
+           str("/scratch/joshuaya/ufactory_lite6/lite6_gripper_narrow.xml"),
             up_axis=self.up_axis,
             xform=wp.transform(
-                (-(self.table_length/2 + 15), -20 , -5),
-                # (-0.5, -0.2, 0.5),
-                # wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),
-                 wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),    
-        ),
-            floating=False,
-            scale=100,  # unit: cm
-            enable_self_collisions=False,
+                (0, 0, 0),
+                wp.quat_identity(),
+            ),
             collapse_fixed_joints=True,
-            force_show_colliders=False,
+            scale=100.0,  # unit: cm
         )
+        # builder.add_urdf(
+        #     str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
+        #     up_axis=self.up_axis,
+        #     xform=wp.transform(
+        #         (-(self.table_length/2 + 15), -20 , -5),
+        #         # (-0.5, -0.2, 0.5),
+        #         # wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),
+        #          wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), -math.pi * 0.5),    
+        # ),
+        #     floating=False,
+        #     scale=100,  # unit: cm
+        #     enable_self_collisions=False,
+        #     collapse_fixed_joints=True,
+        #     force_show_colliders=False,
+        # )
 
         self.robot1_joint_start = 0
         self.robot1_joint_count = builder.joint_dof_count  # Should be 9
@@ -998,29 +983,29 @@ class Example:
         )
         # builder.joint_q[9:15] = [0.0, 0.0, 0.0, -1.5695, 0.0, 2.5307] # yellow joint | green joint are the ones being controlled
 
-        # builder.joint_q = [
-        #     -0.18053661,
-        #  -0.7374746,
-        #     0.05536749, 
-        #   -2.5866921,   
-        #   0.03760305, 
-        #   2.5249953, 
-        #   0.17684303,  
-        #   2.0707765,
-        #    2.073893,
+        builder.joint_q = [
+            -0.18053661,
+         -0.7374746,
+            0.05536749, 
+          -2.5866921,   
+          0.03760305, 
+          2.5249953, 
+          0.17684303,  
+          2.0707765,
+           2.073893,
 
-        #    0.153661,
-        #  -0.7374746,  
-        #   0.05536749, 
-        #   -2.5866921,   
-        #   0.03760305, 
-        #   2.5249953, 
-        #   3.31684303,  
-        #   2.0707765,
-        #    2.073893, 
-        # ]
+           0.153661,
+         -0.7374746,  
+          0.05536749, 
+          -2.5866921,   
+          0.03760305, 
+          2.5249953, 
+          3.31684303,  
+          2.0707765,
+           2.073893, 
+        ]
 
-        builder.joint_q = [-0.44690463, -0.16360998, 0.0331634, -1.9243704, 0.00629504, 1.7765778, 0.35964075, 0.12428027, 0.13249618, 0.45105037, -0.12774606, -0.0442286, -1.8778946, -0.0152316, 1.7634982, 4.319466, 0.12590145, 0.130876181]
+        # builder.joint_q = [10, 5, 20, -1.9243704, 0.00629504, 1.7765778, 0.35964075, 0.12428027, 0.13249618, 0.45105037, -0.12774606, -0.0442286, -1.8778946, -0.0152316, 1.7634982, 4.319466, 0.12590145, 0.130876181]
 
         self.robot2_joint_start = self.robot1_joint_count  # Should be 9
         self.robot2_joint_count = builder.joint_dof_count - self.robot1_body_count  # Should be 9
@@ -1596,7 +1581,7 @@ if __name__ == "__main__":
         default="rand_00MP0SPHA4",
         help="Name of the cloth to manipulate.",
     )
-    parser.set_defaults(num_frames=100, output_path="folding.usd")
+    parser.set_defaults(num_frames=100, output_path="folding.usd", viewer="usd")
     viewer, args = newton.examples.init(parser)
 
     print(f"Running example with device: {args.device}, output path: {args.output_path}, num frames: {args.num_frames}, cloth name {args.cloth_name}")

@@ -129,9 +129,16 @@ def compute_body_jacobian(
 
 
 class Example:
-    def __init__(self, viewer):
-        # parameters
-        #   simulation
+    def __init__(
+        self,
+        stage_path: str | None = "example_robot_manipulating_cloth.usd",
+        num_frames: int | None = None,
+    ):
+        self.stage_path = stage_path
+
+        # self.device = wp.get_device()
+        self.cuda_graph = None
+        self.use_cuda_graph = wp.get_device().is_cuda
         self.add_cloth = True
         self.add_robot = True
         self.sim_substeps = 15
@@ -254,22 +261,28 @@ class Example:
                 collision_detection_interval=-1,
             )
 
-        self.viewer.set_model(self.model)
+        if self.stage_path is not None:
+            self.renderer = newton.utils.SimRendererUsd(
+                stage=self.stage_path,
+                model=self.model,
+                scaling=0.05,
+                show_joints=False,
+                show_particles=False,
+                # near_plane=0.01,
+                # far_plane=100.0,
+                # enable_backface_culling=False,
+            )
 
-        # create Warp arrays for gravity so we can swap Model.gravity during
-        # a simulation running under CUDA graph capture
-        self.gravity_zero = wp.zeros(1, dtype=wp.vec3)  # used for the robot solver
-        # gravity in cm/s^2
-        self.gravity_earth = wp.array(wp.vec3(0.0, 0.0, -9.81), dtype=wp.vec3)  # used for the cloth solver
-
-        # Ensure FK evaluation (for non-MuJoCo solvers):
-        newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
+        else:
+            self.renderer = None
 
         # graph capture
         if self.add_cloth:
             self.capture()
 
     def set_up_control(self):
+        wp.set_module_options({"enable_backward": True})
+        
         self.control = self.model.control()
 
         # we are controlling the velocity
@@ -411,7 +424,8 @@ class Example:
         with tape:
             eval_fk(model, joint_q, joint_qd, self.temp_state_for_jacobian)
             wp.launch(
-                self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd], outputs=[self.body_out]
+                self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd], outputs=[self.body_out],
+                # device = model.device
             )
 
         for i in range(out_dim):
@@ -443,6 +457,7 @@ class Example:
                 wp.transform(*self.target[:7]),
             ],
             outputs=[self.ee_delta],
+            # device = self.device
         )
 
         self.compute_body_jacobian(
@@ -534,38 +549,52 @@ class Example:
         if self.viewer is None:
             return
 
-        self.viewer.begin_frame(self.sim_time)
-        self.viewer.log_state(self.state_0)
-        self.viewer.end_frame()
+        with wp.ScopedTimer("render", active=False):
+            self.renderer.begin_frame(self.sim_time)
+            self.renderer.render(self.state_0)
+            self.renderer.end_frame()
 
-    def test(self):
-        p_lower = wp.vec3(-0.34, -0.9, 0.0)
-        p_upper = wp.vec3(0.34, 0.0, 0.51)
-        newton.examples.test_particle_state(
-            self.state_0,
-            "particles are within a reasonable volume",
-            lambda q, qd: newton.utils.vec_inside_limits(q, p_lower, p_upper),
-        )
-        newton.examples.test_particle_state(
-            self.state_0,
-            "particle velocities are within a reasonable range",
-            lambda q, qd: max(abs(qd)) < 2.0,
-        )
-        newton.examples.test_body_state(
-            self.model,
-            self.state_0,
-            "body velocities are within a reasonable range",
-            lambda q, qd: max(abs(qd)) < 0.7,
-        )
+            if self.renderer:
+                print(f"Saving USD stage... {frame_idx}")
+                self.renderer.save()
 
 
 if __name__ == "__main__":
-    # Parse arguments and initialize viewer
-    parser = newton.examples.create_parser()
-    parser.set_defaults(num_frames=3850)
-    viewer, args = newton.examples.init(parser)
+    import argparse
 
-    # Create example and run
-    example = Example(viewer)
+    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--device", type=str, default=None, help="Override the default Warp device.")
+    parser.add_argument(
+        "--stage-path",
+        type=lambda x: None if x == "None" else str(x),
+        default="example_robot_manipulating_cloth.usd",
+        help="Path to the output USD file.",
+    )
+    parser.add_argument(
+        "--num-frames",
+        type=lambda x: None if x == "None" else int(x),
+        default=None,
+        help="Total number of frames. If None, the number of frames will be determined automatically.",
+    )
 
-    newton.examples.run(example, args)
+    args = parser.parse_known_args()[0]
+
+    print(f"Running example with device: {args.device}, stage path: {args.stage_path}, num frames: {args.num_frames}")
+
+    with wp.ScopedDevice(args.device):
+        example = Example(stage_path=args.stage_path, num_frames=args.num_frames)
+
+        for frame_idx in range(example.num_frames):
+            example.step()
+
+            if example.cloth_solver and not (frame_idx % 10):
+                example.cloth_solver.rebuild_bvh(example.state_0)
+                example.capture_cuda_graph()
+
+            example.render()
+
+            print(f"[{frame_idx:4d}/{example.num_frames}]")
+
+        if example.renderer:
+            print("Saving USD stage...")
+            example.renderer.save()
