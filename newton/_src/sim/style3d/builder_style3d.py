@@ -30,6 +30,7 @@ from ...core.types import (
     Vec3,
 )
 from ...geometry import ParticleFlags
+from ...utils.mesh import MeshAdjacency
 from ..builder import ModelBuilder
 from ..sew import create_trimesh_sew_springs
 from .model_style3d import Style3DModel
@@ -111,23 +112,20 @@ class Style3DModelBuilder(ModelBuilder):
         self,
         builder: Style3DModelBuilder,
         xform: Transform | None = None,
-        update_num_world_count: bool = True,
-        world: int | None = None,
     ):
         """Copies the data from another `Style3DModelBuilder` to this `Style3DModelBuilder`.
 
+        All entities from the source builder are added to this builder's current world context.
+        Any world assignments that existed in the source builder are overwritten.
+
         Args:
-            builder (ModelBuilder): a model builder to add model data from.
-            xform (Transform): offset transform applied to root bodies.
-            update_num_world_count (bool): if True, the number of worlds is incremented by 1.
-            world (int | None): world index to assign to ALL entities from this builder.
+            builder (Style3DModelBuilder): The model builder to copy data from.
+            xform (Transform): Optional offset transform applied to root bodies.
         """
 
         super().add_builder(
             builder=builder,
             xform=xform,
-            update_num_world_count=update_num_world_count,
-            world=world,
         )
 
         style3d_builder_attrs = [
@@ -601,7 +599,7 @@ class Style3DModelBuilder(ModelBuilder):
 
         end_tri = len(self.tri_indices)
 
-        adj = wp.utils.MeshAdjacency(self.tri_indices[start_tri:end_tri], end_tri - start_tri)
+        adj = MeshAdjacency(self.tri_indices[start_tri:end_tri], end_tri - start_tri)
 
         edge_indices = np.fromiter(
             (x for e in adj.edges.values() for x in (e.o0, e.o1, e.v0, e.v1, e.f0, e.f1)),

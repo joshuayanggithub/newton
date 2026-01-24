@@ -29,10 +29,11 @@ from __future__ import annotations
 
 import numpy as np
 import warp as wp
-from pxr import Usd, UsdGeom
+from pxr import Usd
 
 import newton
 import newton.examples
+import newton.usd
 import newton.utils
 from newton import Model, ModelBuilder, State, eval_fk
 from newton.solvers import SolverFeatherstone, SolverVBD
@@ -129,16 +130,9 @@ def compute_body_jacobian(
 
 
 class Example:
-    def __init__(
-        self,
-        stage_path: str | None = "example_robot_manipulating_cloth.usd",
-        num_frames: int | None = None,
-    ):
-        self.stage_path = stage_path
-
-        # self.device = wp.get_device()
-        self.cuda_graph = None
-        self.use_cuda_graph = wp.get_device().is_cuda
+    def __init__(self, viewer, args=None):
+        # parameters
+        #   simulation
         self.add_cloth = True
         self.add_robot = True
         self.sim_substeps = 15
@@ -153,8 +147,8 @@ class Example:
         self.cloth_particle_radius = 0.008
         self.cloth_body_contact_margin = 0.01
         #       self-contact
-        self.self_contact_radius = 0.002
-        self.self_contact_margin = 0.003
+        self.particle_self_contact_radius = 0.002
+        self.particle_self_contact_margin = 0.003
 
         self.soft_contact_ke = 100
         self.soft_contact_kd = 2e-3
@@ -180,7 +174,7 @@ class Example:
             franka = ModelBuilder()
             self.create_articulation(franka)
 
-            self.scene.add_builder(franka)
+            self.scene.add_world(franka)
             self.bodies_per_world = franka.body_count
             self.dof_q_per_world = franka.joint_coord_count
             self.dof_qd_per_world = franka.joint_dof_count
@@ -199,9 +193,11 @@ class Example:
 
         # add the T-shirt
         usd_stage = Usd.Stage.Open(newton.examples.get_asset("unisex_shirt.usd"))
-        usd_geom = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/root/shirt"))
-        mesh_points = np.array(usd_geom.GetPointsAttr().Get())
-        mesh_indices = np.array(usd_geom.GetFaceVertexIndicesAttr().Get())
+        usd_prim = usd_stage.GetPrimAtPath("/root/shirt")
+
+        shirt_mesh = newton.usd.get_mesh(usd_prim)
+        mesh_points = shirt_mesh.vertices
+        mesh_indices = shirt_mesh.indices
         vertices = [wp.vec3(v) for v in mesh_points]
 
         if self.add_cloth:
@@ -230,12 +226,28 @@ class Example:
         self.model.soft_contact_kd = self.soft_contact_kd
         self.model.soft_contact_mu = self.self_contact_friction
 
+        shape_ke = self.model.shape_material_ke.numpy()
+        shape_kd = self.model.shape_material_kd.numpy()
+
+        shape_ke[...] = self.soft_contact_ke
+        shape_kd[...] = self.soft_contact_kd
+
+        self.model.shape_material_ke = wp.array(
+            shape_ke, dtype=self.model.shape_material_ke.dtype, device=self.model.shape_material_ke.device
+        )
+        self.model.shape_material_kd = wp.array(
+            shape_kd, dtype=self.model.shape_material_kd.dtype, device=self.model.shape_material_kd.device
+        )
+
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.target_joint_qd = wp.empty_like(self.state_0.joint_qd)
 
         self.control = self.model.control()
-        self.contacts = self.model.collide(self.state_0)
+
+        # Create collision pipeline (default: unified)
+        self.collision_pipeline = newton.examples.create_collision_pipeline(self.model, args)
+        self.contacts = self.model.collide(self.state_0, collision_pipeline=self.collision_pipeline)
 
         self.sim_time = 0.0
 
@@ -252,29 +264,26 @@ class Example:
             self.cloth_solver = SolverVBD(
                 self.model,
                 iterations=self.iterations,
-                self_contact_radius=self.self_contact_radius,
-                self_contact_margin=self.self_contact_margin,
-                handle_self_contact=True,
-                vertex_collision_buffer_pre_alloc=32,
-                edge_collision_buffer_pre_alloc=64,
                 integrate_with_external_rigid_solver=True,
-                collision_detection_interval=-1,
+                particle_self_contact_radius=self.particle_self_contact_radius,
+                particle_self_contact_margin=self.particle_self_contact_margin,
+                particle_enable_self_contact=True,
+                particle_vertex_contact_buffer_size=32,
+                particle_edge_contact_buffer_size=64,
+                particle_collision_detection_interval=-1,
+                rigid_contact_k_start=self.soft_contact_ke,
             )
 
-        if self.stage_path is not None:
-            self.renderer = newton.utils.SimRendererUsd(
-                stage=self.stage_path,
-                model=self.model,
-                scaling=0.05,
-                show_joints=False,
-                show_particles=False,
-                # near_plane=0.01,
-                # far_plane=100.0,
-                # enable_backface_culling=False,
-            )
+        self.viewer.set_model(self.model)
 
-        else:
-            self.renderer = None
+        # create Warp arrays for gravity so we can swap Model.gravity during
+        # a simulation running under CUDA graph capture
+        self.gravity_zero = wp.zeros(1, dtype=wp.vec3)  # used for the robot solver
+        # gravity in cm/s^2
+        self.gravity_earth = wp.array(wp.vec3(0.0, 0.0, -9.81), dtype=wp.vec3)  # used for the cloth solver
+
+        # Ensure FK evaluation (for non-MuJoCo solvers):
+        newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
 
         # graph capture
         if self.add_cloth:
@@ -536,7 +545,13 @@ class Example:
                 self.model.gravity.assign(self.gravity_earth)
 
             # cloth sim
-            self.contacts = self.model.collide(self.state_0, soft_contact_margin=self.cloth_body_contact_margin)
+            if self.collision_pipeline is not None:
+                self.collision_pipeline.soft_contact_margin = self.cloth_body_contact_margin
+            self.contacts = self.model.collide(
+                self.state_0,
+                collision_pipeline=self.collision_pipeline,
+                soft_contact_margin=self.cloth_body_contact_margin,
+            )
 
             if self.add_cloth:
                 self.cloth_solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
@@ -549,52 +564,38 @@ class Example:
         if self.viewer is None:
             return
 
-        with wp.ScopedTimer("render", active=False):
-            self.renderer.begin_frame(self.sim_time)
-            self.renderer.render(self.state_0)
-            self.renderer.end_frame()
+        self.viewer.begin_frame(self.sim_time)
+        self.viewer.log_state(self.state_0)
+        self.viewer.end_frame()
 
-            if self.renderer:
-                print(f"Saving USD stage... {frame_idx}")
-                self.renderer.save()
+    def test_final(self):
+        p_lower = wp.vec3(-0.34, -0.9, 0.0)
+        p_upper = wp.vec3(0.34, 0.0, 0.51)
+        newton.examples.test_particle_state(
+            self.state_0,
+            "particles are within a reasonable volume",
+            lambda q, qd: newton.utils.vec_inside_limits(q, p_lower, p_upper),
+        )
+        newton.examples.test_particle_state(
+            self.state_0,
+            "particle velocities are within a reasonable range",
+            lambda q, qd: max(abs(qd)) < 2.0,
+        )
+        newton.examples.test_body_state(
+            self.model,
+            self.state_0,
+            "body velocities are within a reasonable range",
+            lambda q, qd: max(abs(qd)) < 0.7,
+        )
 
 
 if __name__ == "__main__":
-    import argparse
+    # Parse arguments and initialize viewer
+    parser = newton.examples.create_parser()
+    parser.set_defaults(num_frames=3850)
+    viewer, args = newton.examples.init(parser)
 
-    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--device", type=str, default=None, help="Override the default Warp device.")
-    parser.add_argument(
-        "--stage-path",
-        type=lambda x: None if x == "None" else str(x),
-        default="example_robot_manipulating_cloth.usd",
-        help="Path to the output USD file.",
-    )
-    parser.add_argument(
-        "--num-frames",
-        type=lambda x: None if x == "None" else int(x),
-        default=None,
-        help="Total number of frames. If None, the number of frames will be determined automatically.",
-    )
+    # Create example and run
+    example = Example(viewer, args)
 
-    args = parser.parse_known_args()[0]
-
-    print(f"Running example with device: {args.device}, stage path: {args.stage_path}, num frames: {args.num_frames}")
-
-    with wp.ScopedDevice(args.device):
-        example = Example(stage_path=args.stage_path, num_frames=args.num_frames)
-
-        for frame_idx in range(example.num_frames):
-            example.step()
-
-            if example.cloth_solver and not (frame_idx % 10):
-                example.cloth_solver.rebuild_bvh(example.state_0)
-                example.capture_cuda_graph()
-
-            example.render()
-
-            print(f"[{frame_idx:4d}/{example.num_frames}]")
-
-        if example.renderer:
-            print("Saving USD stage...")
-            example.renderer.save()
+    newton.examples.run(example, args)

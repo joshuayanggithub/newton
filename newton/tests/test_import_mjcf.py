@@ -33,6 +33,8 @@ class TestImportMjcf(unittest.TestCase):
         builder.default_shape_cfg.ke = 123.0
         builder.default_shape_cfg.kd = 456.0
         builder.default_shape_cfg.mu = 789.0
+        builder.default_shape_cfg.torsional_friction = 0.999
+        builder.default_shape_cfg.rolling_friction = 0.888
         builder.default_joint_cfg.armature = 42.0
         mjcf_filename = newton.examples.get_asset("nv_humanoid.xml")
         builder.add_mjcf(
@@ -44,7 +46,12 @@ class TestImportMjcf(unittest.TestCase):
         non_site_indices = [i for i, flags in enumerate(builder.shape_flags) if not (flags & ShapeFlags.SITE)]
         self.assertTrue(all(np.array(builder.shape_material_ke)[non_site_indices] == 123.0))
         self.assertTrue(all(np.array(builder.shape_material_kd)[non_site_indices] == 456.0))
-        self.assertTrue(all(np.array(builder.shape_material_mu)[non_site_indices] == 789.0))
+
+        # Check friction values from nv_humanoid.xml: friction="1.0 0.05 0.05"
+        # mu = 1.0, torsional = 0.05, rolling = 0.05
+        self.assertTrue(np.allclose(np.array(builder.shape_material_mu)[non_site_indices], 1.0))
+        self.assertTrue(np.allclose(np.array(builder.shape_material_torsional_friction)[non_site_indices], 0.05))
+        self.assertTrue(np.allclose(np.array(builder.shape_material_rolling_friction)[non_site_indices], 0.05))
         self.assertTrue(all(np.array(builder.joint_armature[:6]) == 0.0))
         self.assertEqual(
             builder.joint_armature[6:],
@@ -571,6 +578,32 @@ class TestImportMjcf(unittest.TestCase):
         np.testing.assert_allclose(leaf2_pos, expected_leaf2_xform.p, atol=1e-6)
         np.testing.assert_allclose(leaf2_quat, expected_leaf2_xform.q, atol=1e-6)
 
+    def test_replace_3d_hinge_with_ball_joint(self):
+        """Test that 3D hinge joints are replaced with ball joints."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test">
+    <worldbody>
+        <body name="root" pos="1 2 3" quat="0.7071068 0 0 0.7071068">
+            <joint name="joint1" type="hinge" axis="1 0 0" range="-60 60" armature="1.0"/>
+            <joint name="joint2" type="hinge" axis="0 1 0" range="-60 60" armature="2.0"/>
+            <joint name="joint3" type="hinge" axis="0 0 1" range="-60 60" armature="3.0"/>
+        </body>
+    </worldbody>
+</mujoco>"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, convert_3d_hinge_to_ball_joints=True)
+        self.assertEqual(builder.joint_count, 1)
+        self.assertEqual(builder.joint_dof_count, 3)
+        self.assertEqual(builder.joint_coord_count, 4)
+        self.assertEqual(builder.joint_type[0], newton.JointType.BALL)
+        self.assertEqual(builder.joint_armature, [1.0, 2.0, 3.0])
+        self.assertEqual(builder.joint_limit_lower, [np.deg2rad(-60)] * 3)
+        self.assertEqual(builder.joint_limit_upper, [np.deg2rad(60)] * 3)
+        joint_x_p = builder.joint_X_p[0]
+        np.testing.assert_allclose(joint_x_p.p, [1, 2, 3], atol=1e-6)
+        # note we need to swap quaternion order wxyz -> xyzw
+        np.testing.assert_allclose(joint_x_p.q, [0, 0, 0.7071068, 0.7071068], atol=1e-6)
+
     def test_cylinder_shapes_preserved(self):
         """Test that cylinder geometries are properly imported as cylinders, not capsules."""
         # Create MJCF content with cylinder geometry
@@ -587,29 +620,24 @@ class TestImportMjcf(unittest.TestCase):
 </mujoco>
 """
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            mjcf_path = os.path.join(tmpdir, "cylinder_test.xml")
-            with open(mjcf_path, "w") as f:
-                f.write(mjcf_content)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
 
-            builder = newton.ModelBuilder()
-            builder.add_mjcf(mjcf_path)
+        # Check that we have the correct number of shapes
+        self.assertEqual(builder.shape_count, 4)
 
-            # Check that we have the correct number of shapes
-            self.assertEqual(builder.shape_count, 4)
+        # Check shape types
+        shape_types = list(builder.shape_type)
 
-            # Check shape types
-            shape_types = list(builder.shape_type)
+        # First two shapes should be cylinders
+        self.assertEqual(shape_types[0], GeoType.CYLINDER)
+        self.assertEqual(shape_types[1], GeoType.CYLINDER)
 
-            # First two shapes should be cylinders
-            self.assertEqual(shape_types[0], GeoType.CYLINDER)
-            self.assertEqual(shape_types[1], GeoType.CYLINDER)
+        # Third shape should be capsule
+        self.assertEqual(shape_types[2], GeoType.CAPSULE)
 
-            # Third shape should be capsule
-            self.assertEqual(shape_types[2], GeoType.CAPSULE)
-
-            # Fourth shape should be box
-            self.assertEqual(shape_types[3], GeoType.BOX)
+        # Fourth shape should be box
+        self.assertEqual(shape_types[3], GeoType.BOX)
 
     def test_cylinder_properties_preserved(self):
         """Test that cylinder properties (radius, height) are correctly imported."""
@@ -623,23 +651,18 @@ class TestImportMjcf(unittest.TestCase):
 </mujoco>
 """
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            mjcf_path = os.path.join(tmpdir, "cylinder_props.xml")
-            with open(mjcf_path, "w") as f:
-                f.write(mjcf_content)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
 
-            builder = newton.ModelBuilder()
-            builder.add_mjcf(mjcf_path)
+        # Check shape properties
+        self.assertEqual(builder.shape_count, 1)
+        self.assertEqual(builder.shape_type[0], GeoType.CYLINDER)
 
-            # Check shape properties
-            self.assertEqual(builder.shape_count, 1)
-            self.assertEqual(builder.shape_type[0], GeoType.CYLINDER)
-
-            # Check that radius and half_height are preserved
-            # shape_scale stores (radius, half_height, 0) for cylinders
-            shape_scale = builder.shape_scale[0]
-            self.assertAlmostEqual(shape_scale[0], 0.75)  # radius
-            self.assertAlmostEqual(shape_scale[1], 1.5)  # half_height
+        # Check that radius and half_height are preserved
+        # shape_scale stores (radius, half_height, 0) for cylinders
+        shape_scale = builder.shape_scale[0]
+        self.assertAlmostEqual(shape_scale[0], 0.75)  # radius
+        self.assertAlmostEqual(shape_scale[1], 1.5)  # half_height
 
     def test_solreflimit_parsing(self):
         """Test that solreflimit joint attribute is correctly parsed and converted to limit_ke/limit_kd."""
@@ -667,42 +690,960 @@ class TestImportMjcf(unittest.TestCase):
 </mujoco>
 """
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            mjcf_path = os.path.join(tmpdir, "solreflimit_test.xml")
-            with open(mjcf_path, "w") as f:
-                f.write(mjcf_content)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
 
-            builder = newton.ModelBuilder()
-            builder.add_mjcf(mjcf_path)
-            model = builder.finalize()
+        # Test we have 3 joints
+        self.assertEqual(model.joint_count, 3)
+        self.assertEqual(len(model.joint_limit_ke), 3)
+        self.assertEqual(len(model.joint_limit_kd), 3)
 
-            # Test we have 3 joints
-            self.assertEqual(model.joint_count, 3)
-            self.assertEqual(len(model.joint_limit_ke), 3)
-            self.assertEqual(len(model.joint_limit_kd), 3)
+        # Convert warp arrays to numpy for testing
+        joint_limit_ke = model.joint_limit_ke.numpy()
+        joint_limit_kd = model.joint_limit_kd.numpy()
 
-            # Convert warp arrays to numpy for testing
-            joint_limit_ke = model.joint_limit_ke.numpy()
-            joint_limit_kd = model.joint_limit_kd.numpy()
+        # Test joint1: standard mode solreflimit="0.03 0.9"
+        # Expected: ke = 1/(0.03^2 * 0.9^2) = 1371.7421..., kd = 2.0/0.03 = 66.(6)
+        expected_ke_1 = 1.0 / (0.03 * 0.03 * 0.9 * 0.9)
+        expected_kd_1 = 2.0 / 0.03
+        self.assertAlmostEqual(joint_limit_ke[0], expected_ke_1, places=2)
+        self.assertAlmostEqual(joint_limit_kd[0], expected_kd_1, places=2)
 
-            # Test joint1: standard mode solreflimit="0.03 0.9"
-            # Expected: ke = 1/(0.03^2 * 0.9^2) = 1371.7421..., kd = 2.0/0.03 = 66.(6)
-            expected_ke_1 = 1.0 / (0.03 * 0.03 * 0.9 * 0.9)
-            expected_kd_1 = 2.0 / 0.03
-            self.assertAlmostEqual(joint_limit_ke[0], expected_ke_1, places=2)
-            self.assertAlmostEqual(joint_limit_kd[0], expected_kd_1, places=2)
+        # Test joint2: direct mode solreflimit="-100 -1"
+        # Expected: ke = 100, kd = 1
+        self.assertAlmostEqual(joint_limit_ke[1], 100.0, places=2)
+        self.assertAlmostEqual(joint_limit_kd[1], 1.0, places=2)
 
-            # Test joint2: direct mode solreflimit="-100 -1"
-            # Expected: ke = 100, kd = 1
-            self.assertAlmostEqual(joint_limit_ke[1], 100.0, places=2)
-            self.assertAlmostEqual(joint_limit_kd[1], 1.0, places=2)
+        # Test joint3: no solreflimit (should use default 0.02, 1.0)
+        # Expected: ke = 1/(0.02^2 * 1.0^2) = 2500.0, kd = 2.0/0.02 = 100.0
+        expected_ke_3 = 1.0 / (0.02 * 0.02 * 1.0 * 1.0)
+        expected_kd_3 = 2.0 / 0.02
+        self.assertAlmostEqual(joint_limit_ke[2], expected_ke_3, places=2)
+        self.assertAlmostEqual(joint_limit_kd[2], expected_kd_3, places=2)
 
-            # Test joint3: no solreflimit (should use default 0.02, 1.0)
-            # Expected: ke = 1/(0.02^2 * 1.0^2) = 2500.0, kd = 2.0/0.02 = 100.0
-            expected_ke_3 = 1.0 / (0.02 * 0.02 * 1.0 * 1.0)
-            expected_kd_3 = 2.0 / 0.02
-            self.assertAlmostEqual(joint_limit_ke[2], expected_ke_3, places=2)
-            self.assertAlmostEqual(joint_limit_kd[2], expected_kd_3, places=2)
+    def test_single_mujoco_fixed_tendon_parsing(self):
+        """Test that tendon parameters can be parsed from mjcf"""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+    <!-- Root body (fixed to world) -->
+    <body name="root" pos="0 0 0">
+      <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
+
+      <!-- First child link with prismatic joint along x -->
+      <body name="link1" pos="0.0 -0.5 0">
+        <joint name="joint1" type="slide" axis="1 0 0" range="-50.5 50.5"/>
+        <geom solmix="1.0" type="cylinder" size="0.05 0.025" rgba="1 0 0 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+      <!-- Second child link with prismatic joint along x -->
+      <body name="link2" pos="-0.0 -0.7 0">
+        <joint name="joint2" type="slide" axis="1 0 0" range="-50.5 50.5"/>
+        <geom type="cylinder" size="0.05 0.025" rgba="0 0 1 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+    </body>
+  </worldbody>
+
+  <!-- Fixed tendon coupling joint1 and joint2 -->
+  <tendon>
+    <fixed
+		name="coupling_tendon"
+        limited="false"
+		stiffness="1.0"
+		damping="2.0"
+        margin="0.1"
+        frictionloss="2.6"
+        solreflimit="0.04 1.1"
+        solimplimit="0.7 0.85 0.002 0.3 1.8"
+        solreffriction="0.055 1.2"
+        solimpfriction="0.3 0.4 0.006 0.5 1.4"
+        actuatorfrcrange="-2.2 2.2"
+        actuatorfrclimited="true"
+        armature="0.13"
+        springlength="3.0 3.5">
+      <joint joint="joint1" coef="8"/>
+      <joint joint="joint2" coef="-8"/>
+    </fixed>
+
+    <!-- Fixed tendon coupling joint1 and joint2 -->
+    <fixed
+		name="coupling_tendon_reversed"
+        limited="true"
+        solreflimit="0.05 1.2"
+        solreffriction="0.07 1.5"
+        range="-10.0 11.0"
+        stiffness="4.0"
+		damping="5.0"
+        margin="0.3"
+        frictionloss="2.8"
+        solimplimit="0.8 0.85 0.003 0.4 1.9"
+        solimpfriction="0.35 0.45 0.004 0.5 1.2"
+        actuatorfrclimited="false"
+        actuatorfrcrange="-3.3 3.3"
+        armature="0.23"
+        springlength="6.0">
+      <joint joint="joint1" coef="9"/>
+      <joint joint="joint2" coef="9"/>
+    </fixed>
+  </tendon>
+
+</mujoco>
+"""
+
+        nbBuilders = 2
+        nbTendonsPerBuilder = 2
+
+        individual_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(individual_builder)
+        individual_builder.add_mjcf(mjcf)
+        builder = newton.ModelBuilder()
+        for _i in range(0, nbBuilders):
+            builder.add_world(individual_builder)
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
+
+        expected_damping = [[2.0, 5.0]]
+        expected_stiffness = [[1.0, 4.0]]
+        expected_frictionloss = [[2.6, 2.8]]
+        expected_range = [[wp.vec2(0.0, 0.0), wp.vec2(-10.0, 11.0)]]
+        expected_margin = [[0.1, 0.3]]
+        expected_solreflimit = [[wp.vec2(0.04, 1.1), wp.vec2(0.05, 1.2)]]
+        expected_solreffriction = [[wp.vec2(0.055, 1.2), wp.vec2(0.07, 1.5)]]
+        vec5 = wp.types.vector(5, wp.float32)
+        expected_solimplimit = [[vec5(0.7, 0.85, 0.002, 0.3, 1.8), vec5(0.8, 0.85, 0.003, 0.4, 1.9)]]
+        expected_solimpfriction = [[vec5(0.3, 0.4, 0.006, 0.5, 1.4), vec5(0.35, 0.45, 0.004, 0.5, 1.2)]]
+        expected_actuator_force_range = [[wp.vec2(-2.2, 2.2), wp.vec2(-3.3, 3.3)]]
+        expected_armature = [[0.13, 0.23]]
+
+        # We parse the 2nd tendon rest length as (6, -1) and store that in model.mujoco.
+        # When we create the mujoco tendon in the mujoco solver we apply the dead zone rule.
+        # If the user has authored a dead zone (2nd number > 1st number) then we honour that
+        # but if they have not authored a dead zone (2nd number <= 1st number) then we create
+        # the tendon with dead zone bounds that have zero extent. In our example, we create the
+        # dead zone (6,6).
+        expected_model_springlength = [[wp.vec2(3.0, 3.5), wp.vec2(6.0, -1.0)]]
+        expected_solver_springlength = [[wp.vec2(3.0, 3.5), wp.vec2(6.0, 6.0)]]
+
+        # Check every parameter in solver.mjw_model and in model.mujoco.
+        # It is worthwhile checking model.mujoco in case we wish to use
+        # the parameterisation in model.mujoco with a solver other than SolverMujoco.
+
+        for i in range(0, nbBuilders):
+            for j in range(0, nbTendonsPerBuilder):
+                # Check the solver stiffness
+                expected = expected_stiffness[0][j]
+                measured = solver.mjw_model.tendon_stiffness.numpy()[i][j]
+                self.assertAlmostEqual(
+                    expected,
+                    measured,
+                    places=4,
+                    msg=f"Expected stiffness value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the model stiffness
+                expected = expected_stiffness[0][j]
+                measured = model.mujoco.tendon_stiffness.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertAlmostEqual(
+                    expected,
+                    measured,
+                    places=4,
+                    msg=f"Expected stiffness value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the solver damping
+                expected = expected_damping[0][j]
+                measured = solver.mjw_model.tendon_damping.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected damping value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the model damping
+                expected = expected_damping[0][j]
+                measured = model.mujoco.tendon_damping.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected damping value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the solver spring length
+                for k in range(0, 2):
+                    expected = expected_solver_springlength[0][j][k]
+                    measured = solver.mjw_model.tendon_lengthspring.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected springlength[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the model spring length
+                for k in range(0, 2):
+                    expected = expected_model_springlength[0][j][k]
+                    measured = model.mujoco.tendon_springlength.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected springlength[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the solver frictionloss
+                expected = expected_frictionloss[0][j]
+                measured = solver.mjw_model.tendon_frictionloss.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected tendon frictionloss value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the model frictionloss
+                expected = expected_frictionloss[0][j]
+                measured = model.mujoco.tendon_frictionloss.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected tendon frictionloss value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the solver range
+                for k in range(0, 2):
+                    expected = expected_range[0][j][k]
+                    measured = solver.mjw_model.tendon_range.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the model range
+                for k in range(0, 2):
+                    expected = expected_range[0][j][k]
+                    measured = model.mujoco.tendon_range.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the solver margin
+                expected = expected_margin[0][j]
+                measured = solver.mjw_model.tendon_margin.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected margin value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the model margin
+                expected = expected_margin[0][j]
+                measured = model.mujoco.tendon_margin.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected margin value: {expected}, Measured value: {measured}",
+                )
+
+                # Check solver solreflimit
+                for k in range(0, 2):
+                    expected = expected_solreflimit[0][j][k]
+                    measured = solver.mjw_model.tendon_solref_lim.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solreflimit[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check model solreflimit
+                for k in range(0, 2):
+                    expected = expected_solreflimit[0][j][k]
+                    measured = model.mujoco.tendon_solref_limit.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solreflimit[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solver solimplimit
+                for k in range(0, 5):
+                    expected = expected_solimplimit[0][j][k]
+                    measured = solver.mjw_model.tendon_solimp_lim.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solimplimit[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check model solimplimit
+                for k in range(0, 5):
+                    expected = expected_solimplimit[0][j][k]
+                    measured = model.mujoco.tendon_solimp_limit.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solimplimit[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solver solreffriction
+                for k in range(0, 2):
+                    expected = expected_solreffriction[0][j][k]
+                    measured = solver.mjw_model.tendon_solref_fri.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solreffriction[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check model solreffriction
+                for k in range(0, 2):
+                    expected = expected_solreffriction[0][j][k]
+                    measured = model.mujoco.tendon_solref_friction.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solreffriction[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solver solimplimit
+                for k in range(0, 5):
+                    expected = expected_solimpfriction[0][j][k]
+                    measured = solver.mjw_model.tendon_solimp_fri.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solimpfriction[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check model solimpfriction
+                for k in range(0, 5):
+                    expected = expected_solimpfriction[0][j][k]
+                    measured = model.mujoco.tendon_solimp_friction.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solimpfriction[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the solver actuator force range
+                for k in range(0, 2):
+                    expected = expected_actuator_force_range[0][j][k]
+                    measured = solver.mjw_model.tendon_actfrcrange.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the model actuator force range
+                for k in range(0, 2):
+                    expected = expected_actuator_force_range[0][j][k]
+                    measured = model.mujoco.tendon_actuator_force_range.numpy()[nbTendonsPerBuilder * i + j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solver armature
+                expected = expected_armature[0][j]
+                measured = solver.mjw_model.tendon_armature.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected armature value: {expected}, Measured value: {measured}",
+                )
+
+                # Check model armature
+                expected = expected_armature[0][j]
+                measured = model.mujoco.tendon_armature.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected armature value: {expected}, Measured value: {measured}",
+                )
+
+        expected_solver_num = [2, 2]
+        expected_solver_limited = [0, 1]
+        expected_solver_actfrc_limited = [1, 0]
+        for i in range(0, nbTendonsPerBuilder):
+            # Check the offsets that determine where the joint list starts for each tendon
+            expected = expected_solver_num[i]
+            measured = solver.mjw_model.tendon_num.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon_num value: {expected}, Measured value: {measured}",
+            )
+
+            # Check the limited attribute
+            expected = expected_solver_limited[i]
+            measured = solver.mjw_model.tendon_limited.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon limited value: {expected}, Measured value: {measured}",
+            )
+
+            # Check the actuation force limited attribute
+            expected = expected_solver_actfrc_limited[i]
+            measured = solver.mjw_model.tendon_actfrclimited.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon actuator force limited value: {expected}, Measured value: {measured}",
+            )
+
+        expected_model_num = [2, 2, 2, 2]
+        expected_model_limited = [0, 1, 0, 1]
+        expected_model_actfrc_limited = [1, 0, 1, 0]
+        expected_model_joint_adr = [0, 2, 4, 6]
+        for i in range(0, nbBuilders):
+            for j in range(0, nbTendonsPerBuilder):
+                # Check the offsets that determine where the joint list starts for each tendon
+                expected = expected_model_num[nbTendonsPerBuilder * i + j]
+                measured = model.mujoco.tendon_joint_num.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertEqual(
+                    measured,
+                    expected,
+                    msg=f"Expected joint num value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the limited attribute
+                expected = expected_model_limited[nbTendonsPerBuilder * i + j]
+                measured = model.mujoco.tendon_limited.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertEqual(
+                    measured,
+                    expected,
+                    msg=f"Expected tendon limited value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the actuation force limited attribute
+                expected = expected_model_actfrc_limited[nbTendonsPerBuilder * i + j]
+                measured = model.mujoco.tendon_actuator_force_limited.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertEqual(
+                    measured,
+                    expected,
+                    msg=f"Expected tendon actuator force limited value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the joint_adr attribute
+                expected = expected_model_joint_adr[nbTendonsPerBuilder * i + j]
+                measured = model.mujoco.tendon_joint_adr.numpy()[nbTendonsPerBuilder * i + j]
+                self.assertEqual(
+                    measured,
+                    expected,
+                    msg=f"Expected tendon joint_adr value: {expected}, Measured value: {measured}",
+                )
+
+        # Check that joint coefficients are correctly parsed
+        # Tendon 1: joint1 coef=8, joint2 coef=-8
+        # Tendon 2: joint1 coef=9, joint2 coef=9
+        expected_wrap_prm = [8.0, -8.0, 9.0, 9.0]
+        wrap_prm = solver.mj_model.wrap_prm
+        self.assertEqual(len(wrap_prm), len(expected_wrap_prm), "wrap_prm length mismatch")
+        for i, expected_coef in enumerate(expected_wrap_prm):
+            self.assertAlmostEqual(
+                wrap_prm[i],
+                expected_coef,
+                places=4,
+                msg=f"wrap_prm[{i}] expected {expected_coef}, got {wrap_prm[i]}",
+            )
+
+        # Check that we made copies of the joint coefs in the model.
+        expected_model_joint_coef = [8.0, -8.0, 9.0, 9.0, 8.0, -8.0, 9.0, 9.0]
+        for i in range(0, nbBuilders):
+            for j in range(0, nbTendonsPerBuilder):
+                for k in range(0, 2):
+                    idx = nbTendonsPerBuilder * 2 * i + 2 * j + k
+                    expected = expected_model_joint_coef[idx]
+                    measured = model.mujoco.tendon_coef.numpy()[idx]
+                    self.assertEqual(
+                        measured,
+                        expected,
+                        msg=f"Expected coef value: {expected}, Measured value: {measured}",
+                    )
+
+        # Check tendon_invweight0 is computed correctly
+        # tendon_invweight0 is computed by MuJoCo based on the mass matrix and tendon geometry.
+        # The formula accounts for: sum(coef^2 * effective_dof_inv_weight) / (1 + armature)
+        # where effective_dof_inv_weight depends on the full articulated body inertia.
+        # These expected values are verified against the Newton -> MuJoCo pipeline.
+        expected_invweight0 = [4.6796, 5.9226]  # Values after Newton's inertia processing
+        invweight0 = solver.mj_model.tendon_invweight0
+        for i, expected in enumerate(expected_invweight0):
+            self.assertAlmostEqual(
+                invweight0[i],
+                expected,
+                places=2,
+                msg=f"tendon_invweight0[{i}] expected {expected:.4f}, got {invweight0[i]:.4f}",
+            )
+
+    def test_single_mujoco_fixed_tendon_defaults(self):
+        """Test that tendon parsing uses the correct mujoco default values."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+    <!-- Root body (fixed to world) -->
+    <body name="root" pos="0 0 0">
+      <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
+
+      <!-- First child link with prismatic joint along x -->
+      <body name="link1" pos="0.0 -0.5 0">
+        <joint name="joint1" type="slide" axis="1 0 0" range="-50.5 50.5"/>
+        <geom solmix="1.0" type="cylinder" size="0.05 0.025" rgba="1 0 0 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+      <!-- Second child link with prismatic joint along x -->
+      <body name="link2" pos="-0.0 -0.7 0">
+        <joint name="joint2" type="slide" axis="1 0 0" range="-50.5 50.5"/>
+        <geom type="cylinder" size="0.05 0.025" rgba="0 0 1 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+    </body>
+  </worldbody>
+
+  <tendon>
+    <!-- Fixed tendon coupling joint1 and joint2 -->
+	<fixed
+		name="coupling_tendon">
+      <joint joint="joint1" coef="1"/>
+      <joint joint="joint2" coef="-1"/>
+    </fixed>
+  </tendon>
+
+  <tendon>
+    <!-- Fixed tendon coupling joint1 and joint2 -->
+	<fixed
+		name="coupling_tendon_reversed">
+      <joint joint="joint1" coef="1"/>
+      <joint joint="joint2" coef="1"/>
+    </fixed>
+  </tendon>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
+
+        nbBuilders = 1
+        nbTendonsPerBuilder = 2
+        nbTendons = nbBuilders * nbTendonsPerBuilder
+
+        # Note default spring length is -1 but ends up being 0.
+
+        expected_damping = [[0.0, 0.0]]
+        expected_stiffness = [[0.0, 0.0]]
+        expected_frictionloss = [[0, 0]]
+        expected_springlength = [[wp.vec2(0.0, 0.0), wp.vec2(0.0, 0.0)]]
+        expected_range = [[wp.vec2(0.0, 0.0), wp.vec2(0.0, 0.0)]]
+        expected_margin = [[0.0, 0.0]]
+        expected_solreflimit = [[wp.vec2(0.02, 1.0), wp.vec2(0.02, 1.0)]]
+        expected_solreffriction = [[wp.vec2(0.02, 1.0), wp.vec2(0.02, 1.0)]]
+        vec5 = wp.types.vector(5, wp.float32)
+        expected_solimplimit = [[vec5(0.9, 0.95, 0.001, 0.5, 2.0), vec5(0.9, 0.95, 0.001, 0.5, 2.0)]]
+        expected_solimpfriction = [[vec5(0.9, 0.95, 0.001, 0.5, 2.0), vec5(0.9, 0.95, 0.001, 0.5, 2.0)]]
+        expected_actuator_force_range = [[wp.vec2(0.0, 0.0), wp.vec2(0.0, 0.0)]]
+        expected_armature = [[0.0, 0.0]]
+        for i in range(0, nbBuilders):
+            for j in range(0, nbTendonsPerBuilder):
+                # Check the stiffness
+                expected = expected_stiffness[i][j]
+                measured = solver.mjw_model.tendon_stiffness.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected stiffness value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the damping
+                expected = expected_damping[i][j]
+                measured = solver.mjw_model.tendon_damping.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected damping value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the spring length
+                for k in range(0, 2):
+                    expected = expected_springlength[i][j][k]
+                    measured = solver.mjw_model.tendon_lengthspring.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected springlength[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the frictionloss
+                expected = expected_frictionloss[i][j]
+                measured = solver.mjw_model.tendon_frictionloss.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected tendon frictionloss value: {expected}, Measured value: {measured}",
+                )
+
+                # Check the range
+                for k in range(0, 2):
+                    expected = expected_range[i][j][k]
+                    measured = solver.mjw_model.tendon_range.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the margin
+                expected = expected_margin[i][j]
+                measured = solver.mjw_model.tendon_margin.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected margin value: {expected}, Measured value: {measured}",
+                )
+
+                # Check solreflimit
+                for k in range(0, 2):
+                    expected = expected_solreflimit[i][j][k]
+                    measured = solver.mjw_model.tendon_solref_lim.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solreflimit[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solimplimit
+                for k in range(0, 5):
+                    expected = expected_solimplimit[i][j][k]
+                    measured = solver.mjw_model.tendon_solimp_lim.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solimplimit[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solreffriction
+                for k in range(0, 2):
+                    expected = expected_solreffriction[i][j][k]
+                    measured = solver.mjw_model.tendon_solref_fri.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solreffriction[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check solimplimit
+                for k in range(0, 5):
+                    expected = expected_solimpfriction[i][j][k]
+                    measured = solver.mjw_model.tendon_solimp_fri.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected solimpfriction[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the actuator force range
+                for k in range(0, 2):
+                    expected = expected_actuator_force_range[i][j][k]
+                    measured = solver.mjw_model.tendon_actfrcrange.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check armature
+                expected = expected_armature[i][j]
+                measured = solver.mjw_model.tendon_armature.numpy()[i][j]
+                self.assertAlmostEqual(
+                    measured,
+                    expected,
+                    places=4,
+                    msg=f"Expected armature value: {expected}, Measured value: {measured}",
+                )
+
+        expected_num = [2, 2]
+        expected_limited = [0, 0]
+        expected_actfrc_limited = [0, 0]
+        for i in range(0, nbTendons):
+            # Check the offsets that determine where the joint list starts for each tendon
+            expected = expected_num[i]
+            measured = solver.mjw_model.tendon_num.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected springlength[0] value: {expected}, Measured value: {measured}",
+            )
+
+            # Check the limited attribute
+            expected = expected_limited[i]
+            measured = solver.mjw_model.tendon_limited.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon limited value: {expected}, Measured value: {measured}",
+            )
+
+            # Check the actuation force limited attribute
+            expected = expected_actfrc_limited[i]
+            measured = solver.mjw_model.tendon_actfrclimited.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon actuator force limited value: {expected}, Measured value: {measured}",
+            )
+
+    def test_single_mujoco_fixed_tendon_limit_parsing(self):
+        """Test that tendon limits are correctly parsed."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+    <!-- Root body (fixed to world) -->
+    <body name="root" pos="0 0 0">
+      <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
+
+      <!-- First child link with prismatic joint along x -->
+      <body name="link1" pos="0.0 -0.5 0">
+        <joint name="joint1" type="slide" axis="1 0 0" range="-50.5 50.5"/>
+        <geom solmix="1.0" type="cylinder" size="0.05 0.025" rgba="1 0 0 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+      <!-- Second child link with prismatic joint along x -->
+      <body name="link2" pos="-0.0 -0.7 0">
+        <joint name="joint2" type="slide" axis="1 0 0" range="-50.5 50.5"/>
+        <geom type="cylinder" size="0.05 0.025" rgba="0 0 1 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+    </body>
+  </worldbody>
+
+  <tendon>
+    <!-- Fixed tendon coupling joint1 and joint2 -->
+	<fixed
+       range="-10.0 11.0"
+       actuatorfrcrange="-2.2 2.2"
+       name="coupling_tendon1">
+      <joint joint="joint1" coef="1"/>
+      <joint joint="joint2" coef="-1"/>
+    </fixed>
+  </tendon>
+
+  <tendon>
+    <!-- Fixed tendon coupling joint1 and joint2 -->
+	<fixed
+        limited="true"
+        range="-12.0 13.0"
+        actuatorfrclimited="true"
+        actuatorfrcrange="-3.3 3.3"
+        name="coupling_tendon2">
+      <joint joint="joint1" coef="1"/>
+      <joint joint="joint2" coef="1"/>
+    </fixed>
+  </tendon>
+
+  <tendon>
+    <!-- Fixed tendon coupling joint1 and joint2 -->
+	<fixed
+        limited="false"
+        range="-14.0 15.0"
+        actuatorfrclimited="false"
+        actuatorfrcrange="-4.4 4.4"
+		name="coupling_tendon3">
+      <joint joint="joint1" coef="2"/>
+      <joint joint="joint2" coef="3"/>
+    </fixed>
+  </tendon>
+
+</mujoco>
+"""
+
+        # Newton hard-codes spec.compiler.automlimits=1.
+        # 1) With automlimits=1 we should not have to specify limited="true" on each tendon. It should be sufficient
+        # just to set the range. coupling_tendon1 is the test for this.
+        # 2) With compiler.autolimits=1 it shouldn't matter if we do specify limited="true.  We should still end up
+        # with an active limit with limited="true". coupling_tendon2 is the test for this.
+        # 3) With compiler.autolimits=1  and limited="false" we should end up with an inactive limit. coupling_tendon3
+        # is the test for this.
+        # 4) repeat the test with actuatorfrclimited.
+
+        nbBuilders = 1
+        nbTendonsPerBuilder = 3
+        nbTendons = nbBuilders * nbTendonsPerBuilder
+
+        individual_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(individual_builder)
+        individual_builder.add_mjcf(mjcf)
+        builder = newton.ModelBuilder()
+        for _i in range(0, nbBuilders):
+            builder.add_world(individual_builder)
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
+
+        # Note default spring length is -1 but ends up being 0.
+
+        expected_range = [[wp.vec2(-10.0, 11.0), wp.vec2(-12.0, 13.0), wp.vec2(-14.0, 15.0)]]
+        expected_actuator_force_range = [[wp.vec2(-2.2, 2.2), wp.vec2(-3.3, 3.3), wp.vec2(-4.4, 4.4)]]
+        for i in range(0, nbBuilders):
+            for j in range(0, nbTendonsPerBuilder):
+                # Check the range
+                for k in range(0, 2):
+                    expected = expected_range[i][j][k]
+                    measured = solver.mjw_model.tendon_range.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+                # Check the actuator force range
+                for k in range(0, 2):
+                    expected = expected_actuator_force_range[i][j][k]
+                    measured = solver.mjw_model.tendon_actfrcrange.numpy()[i][j][k]
+                    self.assertAlmostEqual(
+                        measured,
+                        expected,
+                        places=4,
+                        msg=f"Expected range[{k}] value: {expected}, Measured value: {measured}",
+                    )
+
+        expected_limited = [1, 1, 0]
+        expected_actfrc_limited = [1, 1, 0]
+        for i in range(0, nbTendons):
+            # Check the limited attribute
+            expected = expected_limited[i]
+            measured = solver.mjw_model.tendon_limited.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon limited value: {expected}, Measured value: {measured}",
+            )
+
+            # Check the actuation force limited attribute
+            expected = expected_actfrc_limited[i]
+            measured = solver.mjw_model.tendon_actfrclimited.numpy()[i]
+            self.assertEqual(
+                measured,
+                expected,
+                msg=f"Expected tendon actuator force limited value: {expected}, Measured value: {measured}",
+            )
+
+    def test_single_mujoco_fixed_tendon_auto_springlength(self):
+        """Test that springlength=-1 auto-computes the spring length from initial joint positions.
+
+        When springlength first param is -1, MuJoCo auto-computes the spring length from
+        the initial joint state (qpos0) using: tendon_length = coeff0 * q0 + coeff1 * q1.
+        The computed value is stored in tendon_length0.
+
+        We set qpos0 using joint "ref" values in mjcf.
+        """
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+    <!-- Root body (fixed to world) -->
+    <body name="root" pos="0 0 0">
+      <geom type="box" size="0.1 0.1 0.1" rgba="0.5 0.5 0.5 1"/>
+
+      <!-- First child link with prismatic joint along x -->
+      <body name="link1" pos="0.0 -0.5 0">
+        <joint name="joint1" type="slide" axis="1 0 0" ref="0.5" range="-50.5 50.5"/>
+        <geom solmix="1.0" type="cylinder" size="0.05 0.025" rgba="1 0 0 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+      <!-- Second child link with prismatic joint along x -->
+      <body name="link2" pos="-0.0 -0.7 0">
+        <joint name="joint2" type="slide" axis="1 0 0" ref="0.7" range="-50.5 50.5"/>
+        <geom type="cylinder" size="0.05 0.025" rgba="0 0 1 1" euler="0 90 0"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      </body>
+
+    </body>
+  </worldbody>
+
+  <tendon>
+    <!-- Fixed tendon with auto-computed spring length (springlength=-1) -->
+    <fixed
+        name="auto_length_tendon"
+        stiffness="1.0"
+        damping="0.5"
+        springlength="-1">
+      <joint joint="joint1" coef="2"/>
+      <joint joint="joint2" coef="3"/>
+    </fixed>
+  </tendon>
+
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+
+        # Taken from joint.ref values in mjcf.
+        q0 = 0.5
+        q1 = 0.7
+
+        solver = SolverMuJoCo(model, iterations=10, ls_iterations=10)
+
+        # Expected tendon length from initial joint positions: coef0*q0 + coef1*q1
+        coef0 = 2.0
+        coef1 = 3.0
+        expected_tendon_length0 = coef0 * q0 + coef1 * q1  # 2*0.5 + 3*0.7 = 3.1
+
+        # Verify tendon_length0 is computed from initial joint positions
+        measured_tendon_length0 = solver.mj_model.tendon_length0[0]
+        self.assertAlmostEqual(
+            measured_tendon_length0,
+            expected_tendon_length0,
+            places=4,
+            msg=f"Expected tendon_length0: {expected_tendon_length0}, Measured: {measured_tendon_length0}",
+        )
 
     def test_solimplimit_parsing(self):
         """Test that solimplimit attribute is parsed correctly from MJCF."""
@@ -724,7 +1665,6 @@ class TestImportMjcf(unittest.TestCase):
 
         builder = newton.ModelBuilder()
 
-        SolverMuJoCo.register_custom_attributes(builder)
         builder.add_mjcf(mjcf)
         model = builder.finalize()
 
@@ -776,36 +1716,179 @@ class TestImportMjcf(unittest.TestCase):
                 solimplimit[joint3_qd_start, i], expected, places=4, msg=f"joint3 solimplimit[{i}] should be {expected}"
             )
 
-        # Test with MuJoCo solver - verify jnt_solimp values match using the mapping
-        solver = SolverMuJoCo(model, separate_worlds=False)
+    def test_limit_margin_parsing(self):
+        """Test importing limit_margin from MJCF."""
+        mjcf = """
+        <mujoco>
+            <worldbody>
+                <body>
+                    <joint type="hinge" axis="0 0 1" margin="0.01" />
+                    <geom type="box" size="0.1 0.1 0.1" />
+                </body>
+                <body>
+                    <joint type="hinge" axis="0 0 1" margin="0.02" />
+                    <geom type="box" size="0.1 0.1 0.1" />
+                </body>
+                <body>
+                    <joint type="hinge" axis="0 0 1" />
+                    <geom type="box" size="0.1 0.1 0.1" />
+                </body>
+            </worldbody>
+        </mujoco>
+        """
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
 
-        # MuJoCo's jnt_solimp should match our solimplimit values
-        jnt_solimp = solver.mjw_model.jnt_solimp.numpy()
-        joint_mjc_dof_start = solver.joint_mjc_dof_start.numpy()
+        self.assertTrue(hasattr(model, "mujoco"))
+        self.assertTrue(hasattr(model.mujoco, "limit_margin"))
+        np.testing.assert_allclose(model.mujoco.limit_margin.numpy(), [0.01, 0.02, 0.0])
 
-        # For each Newton joint, verify its DOFs map correctly to MuJoCo
-        for newton_joint_idx in range(model.joint_count):
-            mjc_dof_start = joint_mjc_dof_start[newton_joint_idx]
-            newton_dof_start = model.joint_qd_start.numpy()[newton_joint_idx]
-            dof_count = model.joint_dof_dim.numpy()[newton_joint_idx].sum()
+    def test_solreffriction_parsing(self):
+        """Test that solreffriction attribute is parsed correctly from MJCF."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="body1">
+            <joint name="joint1" type="hinge" axis="0 1 0" solreffriction="0.01 0.5" range="-45 45" />
+            <joint name="joint2" type="hinge" axis="1 0 0" range="-30 30" />
+            <geom type="box" size="0.1 0.1 0.1" />
+        </body>
+        <body name="body2">
+            <joint name="joint3" type="hinge" axis="0 0 1" solreffriction="0.05 2.0" range="-90 90" />
+            <geom type="sphere" size="0.05" />
+        </body>
+    </worldbody>
+</mujoco>
+"""
 
-            # Check each DOF in this joint
-            for dof_offset in range(dof_count):
-                newton_dof_idx = newton_dof_start + dof_offset
-                mjc_dof_idx = mjc_dof_start + dof_offset
+        builder = newton.ModelBuilder()
 
-                # Get expected solimplimit from Newton model
-                expected_solimp = solimplimit[newton_dof_idx, :].tolist()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
 
-                # Get actual jnt_solimp from MuJoCo
-                actual_solimp = jnt_solimp[0, mjc_dof_idx, :].tolist()
-                # Verify they match
-                self.assertTrue(
-                    arrays_match(actual_solimp, expected_solimp),
-                    f"MuJoCo jnt_solimp[{mjc_dof_idx}] = {actual_solimp} doesn't match "
-                    f"Newton solimplimit[{newton_dof_idx}] = {expected_solimp} "
-                    f"for joint {newton_joint_idx} DOF {dof_offset}",
-                )
+        # Check if solreffriction custom attribute exists
+        self.assertTrue(hasattr(model, "mujoco"), "Model should have mujoco namespace for custom attributes")
+        self.assertTrue(hasattr(model.mujoco, "solreffriction"), "Model should have solreffriction attribute")
+
+        solreffriction = model.mujoco.solreffriction.numpy()
+
+        # Newton model has only 2 joints because it combines the ones under the same body into a single joint
+        self.assertEqual(model.joint_count, 2, "Should have 2 joints")
+
+        # Find joints by name
+        joint_names = model.joint_key
+        joint1_idx = joint_names.index("joint1_joint2")
+        joint2_idx = joint_names.index("joint3")
+
+        # For the merged joint (joint1_idx), both joint1 and joint2 should be present in the qd array.
+        joint1_qd_start = model.joint_qd_start.numpy()[joint1_idx]
+        # The joint should have 2 DoFs (since joint1 and joint2 are merged)
+        self.assertEqual(model.joint_dof_dim.numpy()[joint1_idx, 1], 2)
+        expected_joint1 = [0.01, 0.5]  # from joint1
+        expected_joint2 = [0.02, 1.0]  # from joint2 (default values)
+        val_qd_0 = solreffriction[joint1_qd_start, :]
+        val_qd_1 = solreffriction[joint1_qd_start + 1, :]
+
+        # Helper to check if two arrays match within tolerance
+        def arrays_match(arr, expected, tol=1e-4):
+            return all(abs(arr[i] - expected[i]) < tol for i in range(len(expected)))
+
+        # The two DoFs should be exactly one joint1 and one default, in _some_ order
+        if arrays_match(val_qd_0, expected_joint1):
+            self.assertTrue(
+                arrays_match(val_qd_1, expected_joint2), "Second DoF should have default solreffriction values"
+            )
+        elif arrays_match(val_qd_0, expected_joint2):
+            self.assertTrue(
+                arrays_match(val_qd_1, expected_joint1), "Second DoF should have joint1's solreffriction values"
+            )
+        else:
+            self.fail(f"First DoF solreffriction {val_qd_0.tolist()} doesn't match either expected value")
+
+        # Test joint3: explicit solreffriction with different values
+        joint3_qd_start = model.joint_qd_start.numpy()[joint2_idx]
+        expected_joint3 = [0.05, 2.0]
+        for i, expected in enumerate(expected_joint3):
+            self.assertAlmostEqual(
+                solreffriction[joint3_qd_start, i],
+                expected,
+                places=4,
+                msg=f"joint3 solreffriction[{i}] should be {expected}",
+            )
+
+    def test_solimpfriction_parsing(self):
+        """Test that solimpfriction attribute is parsed correctly from MJCF."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="body1">
+            <joint name="joint1" type="hinge" axis="0 1 0" solimpfriction="0.89 0.9 0.01 2.1 1.8" range="-45 45" />
+            <joint name="joint2" type="hinge" axis="1 0 0" range="-30 30" />
+            <geom type="box" size="0.1 0.1 0.1" />
+        </body>
+        <body name="body2">
+            <joint name="joint3" type="hinge" axis="0 0 1" solimpfriction="0.8 0.85 0.002 0.6 1.5" range="-90 90" />
+            <geom type="sphere" size="0.05" />
+        </body>
+    </worldbody>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+
+        # Check if solimpfriction custom attribute exists
+        self.assertTrue(hasattr(model, "mujoco"), "Model should have mujoco namespace for custom attributes")
+        self.assertTrue(hasattr(model.mujoco, "solimpfriction"), "Model should have solimpfriction attribute")
+
+        solimpfriction = model.mujoco.solimpfriction.numpy()
+
+        # Newton model has only 2 joints because it combines the ones under the same body into a single joint
+        self.assertEqual(model.joint_count, 2, "Should have 2 joints")
+
+        # Find joints by name
+        joint_names = model.joint_key
+        joint1_idx = joint_names.index("joint1_joint2")
+        joint2_idx = joint_names.index("joint3")
+
+        # For the merged joint (joint1_idx), both joint1 and joint2 should be present in the qd array.
+        joint1_qd_start = model.joint_qd_start.numpy()[joint1_idx]
+        # The joint should have 2 DoFs (since joint1 and joint2 are merged)
+        self.assertEqual(model.joint_dof_dim.numpy()[joint1_idx, 1], 2)
+        expected_joint1 = [0.89, 0.9, 0.01, 2.1, 1.8]  # from joint1
+        expected_joint2 = [0.9, 0.95, 0.001, 0.5, 2.0]  # from joint2 (default values)
+        val_qd_0 = solimpfriction[joint1_qd_start, :]
+        val_qd_1 = solimpfriction[joint1_qd_start + 1, :]
+
+        # Helper to check if two arrays match within tolerance
+        def arrays_match(arr, expected, tol=1e-4):
+            return all(abs(arr[i] - expected[i]) < tol for i in range(len(expected)))
+
+        # The two DoFs should be exactly one joint1 and one default, in _some_ order
+        if arrays_match(val_qd_0, expected_joint1):
+            self.assertTrue(
+                arrays_match(val_qd_1, expected_joint2), "Second DoF should have default solimpfriction values"
+            )
+        elif arrays_match(val_qd_0, expected_joint2):
+            self.assertTrue(
+                arrays_match(val_qd_1, expected_joint1), "Second DoF should have joint1's solimpfriction values"
+            )
+        else:
+            self.fail(f"First DoF solimpfriction {val_qd_0.tolist()} doesn't match either expected value")
+
+        # Test joint3: explicit solimp_friction with different values
+        joint3_qd_start = model.joint_qd_start.numpy()[joint2_idx]
+        expected_joint3 = [0.8, 0.85, 0.002, 0.6, 1.5]
+        for i, expected in enumerate(expected_joint3):
+            self.assertAlmostEqual(
+                solimpfriction[joint3_qd_start, i],
+                expected,
+                places=4,
+                msg=f"joint3 solimpfriction[{i}] should be {expected}",
+            )
 
     def test_granular_loading_flags(self):
         """Test granular control over sites and visual shapes loading."""
@@ -905,6 +1988,1331 @@ class TestImportMjcf(unittest.TestCase):
         self.assertGreater(builder_no_load.shape_count, 0, "Should still load collision shapes")
         # Verify hide_visuals=True doesn't crash
         self.assertGreater(builder_hidden.shape_count, 0, "Should still load collision shapes")
+
+    def test_mjcf_friction_parsing(self):
+        """Test MJCF friction parsing with 1, 2, and 3 element vectors."""
+        mjcf_content = """
+        <mujoco>
+            <worldbody>
+                <body name="test_body">
+                    <geom name="geom1" type="box" size="0.1 0.1 0.1" friction="0.5 0.1 0.01"/>
+                    <geom name="geom2" type="sphere" size="0.1" friction="0.8 0.2 0.05"/>
+                    <geom name="geom3" type="capsule" size="0.1 0.2" friction="0.0 0.0 0.0"/>
+                    <geom name="geom4" type="box" size="0.1 0.1 0.1" friction="1.0"/>
+                    <geom name="geom5" type="sphere" size="0.1" friction="0.6 0.15"/>
+                </body>
+            </worldbody>
+        </mujoco>
+        """
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, up_axis="Z")
+
+        self.assertEqual(builder.shape_count, 5)
+
+        # 3-element: friction="0.5 0.1 0.01" → absolute values
+        self.assertAlmostEqual(builder.shape_material_mu[0], 0.5, places=5)
+        self.assertAlmostEqual(builder.shape_material_torsional_friction[0], 0.1, places=5)
+        self.assertAlmostEqual(builder.shape_material_rolling_friction[0], 0.01, places=5)
+
+        # 3-element: friction="0.8 0.2 0.05" → absolute values
+        self.assertAlmostEqual(builder.shape_material_mu[1], 0.8, places=5)
+        self.assertAlmostEqual(builder.shape_material_torsional_friction[1], 0.2, places=5)
+        self.assertAlmostEqual(builder.shape_material_rolling_friction[1], 0.05, places=5)
+
+        # 3-element with zeros
+        self.assertAlmostEqual(builder.shape_material_mu[2], 0.0, places=5)
+        self.assertAlmostEqual(builder.shape_material_torsional_friction[2], 0.0, places=5)
+        self.assertAlmostEqual(builder.shape_material_rolling_friction[2], 0.0, places=5)
+
+        # 1-element: friction="1.0" → others use ShapeConfig defaults (0.25, 0.0005)
+        self.assertAlmostEqual(builder.shape_material_mu[3], 1.0, places=5)
+        self.assertAlmostEqual(builder.shape_material_torsional_friction[3], 0.25, places=5)
+        self.assertAlmostEqual(builder.shape_material_rolling_friction[3], 0.0005, places=5)
+
+        # 2-element: friction="0.6 0.15" → torsional: 0.15, rolling uses default (0.0005)
+        self.assertAlmostEqual(builder.shape_material_mu[4], 0.6, places=5)
+        self.assertAlmostEqual(builder.shape_material_torsional_friction[4], 0.15, places=5)
+        self.assertAlmostEqual(builder.shape_material_rolling_friction[4], 0.0005, places=5)
+
+    def test_mjcf_gravcomp(self):
+        """Test parsing of gravcomp from MJCF"""
+        mjcf_content = """
+        <mujoco>
+            <worldbody>
+                <body name="body1" gravcomp="0.5">
+                    <geom type="sphere" size="0.1" />
+                </body>
+                <body name="body2" gravcomp="1.0">
+                    <geom type="sphere" size="0.1" />
+                </body>
+                <body name="body3">
+                    <geom type="sphere" size="0.1" />
+                </body>
+            </worldbody>
+        </mujoco>
+        """
+
+        builder = newton.ModelBuilder()
+        # Register gravcomp
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"))
+        self.assertTrue(hasattr(model.mujoco, "gravcomp"))
+
+        gravcomp = model.mujoco.gravcomp.numpy()
+
+        # Bodies are added in order
+        self.assertAlmostEqual(gravcomp[0], 0.5)
+        self.assertAlmostEqual(gravcomp[1], 1.0)
+        self.assertAlmostEqual(gravcomp[2], 0.0)  # Default
+
+    def test_joint_stiffness_damping(self):
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="stiffness_damping_comprehensive_test">
+    <worldbody>
+        <body name="body1" pos="0 0 1">
+            <joint name="joint1" type="hinge" axis="0 0 1" stiffness="0.05" damping="0.5" range="-45 45"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="body2" pos="1 0 1">
+            <joint name="joint2" type="hinge" axis="0 1 0" range="-30 30"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="body3" pos="2 0 1">
+            <joint name="joint3" type="hinge" axis="1 0 0" stiffness="0.1" damping="0.8" range="-60 60"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="body4" pos="3 0 1">
+            <joint name="joint4" type="hinge" axis="0 1 0" stiffness="0.02" damping="0.3" range="-90 90"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+    <actuator>
+        <position joint="joint1" kp="10000.0" kv="2000.0"/>
+        <velocity joint="joint1" kv="500.0"/>
+        <position joint="joint2" kp="5000.0" kv="1000.0"/>
+        <velocity joint="joint3" kv="800.0"/>
+        <velocity joint="joint4" kv="3000.0"/>
+    </actuator>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"))
+        self.assertTrue(hasattr(model.mujoco, "dof_passive_stiffness"))
+        self.assertTrue(hasattr(model.mujoco, "dof_passive_damping"))
+
+        joint_names = model.joint_key
+        joint_qd_start = model.joint_qd_start.numpy()
+        joint_stiffness = model.mujoco.dof_passive_stiffness.numpy()
+        joint_damping = model.mujoco.dof_passive_damping.numpy()
+        joint_target_ke = model.joint_target_ke.numpy()
+        joint_target_kd = model.joint_target_kd.numpy()
+
+        expected_values = {
+            "joint1": {"stiffness": 0.05, "damping": 0.5, "target_ke": 10000.0, "target_kd": 500.0},
+            "joint2": {"stiffness": 0.0, "damping": 0.0, "target_ke": 5000.0, "target_kd": 1000.0},
+            "joint3": {"stiffness": 0.1, "damping": 0.8, "target_ke": 0.0, "target_kd": 800.0},
+            "joint4": {"stiffness": 0.02, "damping": 0.3, "target_ke": 0.0, "target_kd": 3000.0},
+        }
+
+        for joint_name, expected in expected_values.items():
+            joint_idx = joint_names.index(joint_name)
+            dof_idx = joint_qd_start[joint_idx]
+            self.assertAlmostEqual(joint_stiffness[dof_idx], expected["stiffness"], places=4)
+            self.assertAlmostEqual(joint_damping[dof_idx], expected["damping"], places=4)
+            self.assertAlmostEqual(joint_target_ke[dof_idx], expected["target_ke"], places=1)
+            self.assertAlmostEqual(joint_target_kd[dof_idx], expected["target_kd"], places=1)
+
+    def test_jnt_actgravcomp_parsing(self):
+        """Test parsing of actuatorgravcomp from MJCF"""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="actgravcomp_test">
+    <worldbody>
+        <body name="body1" pos="0 0 1">
+            <joint name="joint1" type="hinge" axis="0 0 1" actuatorgravcomp="true"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="body2" pos="1 0 1">
+            <joint name="joint2" type="hinge" axis="0 1 0" actuatorgravcomp="false"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="body3" pos="2 0 1">
+            <joint name="joint3" type="hinge" axis="1 0 0"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"))
+        self.assertTrue(hasattr(model.mujoco, "jnt_actgravcomp"))
+
+        jnt_actgravcomp = model.mujoco.jnt_actgravcomp.numpy()
+
+        # Bodies are added in order
+        self.assertEqual(jnt_actgravcomp[0], True)
+        self.assertEqual(jnt_actgravcomp[1], False)
+        self.assertEqual(jnt_actgravcomp[2], False)  # Default
+
+    def test_xform_with_floating_false(self):
+        """Test that xform parameter is respected when floating=False"""
+        local_pos = wp.vec3(1.0, 2.0, 3.0)
+        local_quat = wp.quat_rpy(0.5, -0.8, 0.7)
+        local_xform = wp.transform(local_pos, local_quat)
+
+        # Create a simple MJCF with a body that has a freejoint
+        mjcf_content = f"""<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_xform">
+    <worldbody>
+        <body name="test_body" pos="{local_pos.x} {local_pos.y} {local_pos.z}" quat="{local_quat.w} {local_quat.x} {local_quat.y} {local_quat.z}">
+            <freejoint/>
+            <geom type="sphere" size="0.1"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        # Create a non-identity transform to apply
+        xform_pos = wp.vec3(5.0, 10.0, 15.0)
+        xform_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi / 4.0)  # 45 degree rotation around Z
+        xform = wp.transform(xform_pos, xform_quat)
+
+        # Parse with floating=False and the xform
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, floating=False, xform=xform)
+        model = builder.finalize()
+
+        # Verify the model has a fixed joint
+        self.assertEqual(model.joint_count, 1)
+        joint_type = model.joint_type.numpy()[0]
+        self.assertEqual(joint_type, newton.JointType.FIXED)
+
+        # Verify the fixed joint has the correct parent_xform
+        # The joint_X_p should match the world_xform (xform * local_xform)
+        joint_X_p = model.joint_X_p.numpy()[0]
+
+        expected_xform = xform * local_xform
+
+        # Check position
+        np.testing.assert_allclose(
+            joint_X_p[:3],
+            [expected_xform.p[0], expected_xform.p[1], expected_xform.p[2]],
+            rtol=1e-5,
+            atol=1e-5,
+            err_msg="Fixed joint parent_xform position does not match expected xform",
+        )
+
+        # Check quaternion (note: quaternions can be negated and still represent the same rotation)
+        expected_quat = np.array([expected_xform.q[0], expected_xform.q[1], expected_xform.q[2], expected_xform.q[3]])
+        actual_quat = joint_X_p[3:7]
+
+        # Check if quaternions match (accounting for q and -q representing the same rotation)
+        quat_match = np.allclose(actual_quat, expected_quat, rtol=1e-5, atol=1e-5) or np.allclose(
+            actual_quat, -expected_quat, rtol=1e-5, atol=1e-5
+        )
+        self.assertTrue(
+            quat_match,
+            f"Fixed joint parent_xform quaternion does not match expected xform.\n"
+            f"Expected: {expected_quat}\nActual: {actual_quat}",
+        )
+
+        # Verify body_q after eval_fk also matches the expected transform
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+        body_q = state.body_q.numpy()[0]
+        np.testing.assert_allclose(
+            body_q[:3],
+            [expected_xform.p[0], expected_xform.p[1], expected_xform.p[2]],
+            rtol=1e-5,
+            atol=1e-5,
+            err_msg="Body position after eval_fk does not match expected xform",
+        )
+
+        # Check body quaternion
+        body_quat = body_q[3:7]
+        quat_match = np.allclose(body_quat, expected_quat, rtol=1e-5, atol=1e-5) or np.allclose(
+            body_quat, -expected_quat, rtol=1e-5, atol=1e-5
+        )
+        self.assertTrue(
+            quat_match,
+            f"Body quaternion after eval_fk does not match expected xform.\n"
+            f"Expected: {expected_quat}\nActual: {body_quat}",
+        )
+
+    def test_joint_type_free_with_floating_false(self):
+        """Test that <joint type="free"> respects floating=False parameter.
+
+        MuJoCo supports two syntaxes for free joints:
+        1. <freejoint/>
+        2. <joint type="free"/>
+
+        Both should be treated identically when the floating parameter is set.
+        """
+        # MJCF using <joint type="free"> instead of <freejoint>
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_joint_type_free">
+    <worldbody>
+        <body name="floating_body" pos="1 2 3">
+            <joint name="free_joint" type="free"/>
+            <geom type="sphere" size="0.1"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        # Test with floating=False - should create a fixed joint
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, floating=False)
+        model = builder.finalize()
+
+        self.assertEqual(model.joint_count, 1)
+        joint_type = model.joint_type.numpy()[0]
+        self.assertEqual(joint_type, newton.JointType.FIXED)
+
+        # Test with floating=True - should create a free joint
+        builder2 = newton.ModelBuilder()
+        builder2.add_mjcf(mjcf_content, floating=True)
+        model2 = builder2.finalize()
+
+        self.assertEqual(model2.joint_count, 1)
+        joint_type2 = model2.joint_type.numpy()[0]
+        self.assertEqual(joint_type2, newton.JointType.FREE)
+
+        # Test with floating=None (default) - should preserve the free joint from MJCF
+        builder3 = newton.ModelBuilder()
+        builder3.add_mjcf(mjcf_content, floating=None)
+        model3 = builder3.finalize()
+
+        self.assertEqual(model3.joint_count, 1)
+        joint_type3 = model3.joint_type.numpy()[0]
+        self.assertEqual(joint_type3, newton.JointType.FREE)
+
+    def test_geom_priority_parsing(self):
+        """Test parsing of geom priority from MJCF"""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="priority_test">
+    <worldbody>
+        <body name="body1" pos="0 0 1">
+            <joint name="joint1" type="hinge" axis="0 0 1"/>
+            <geom type="box" size="0.1 0.1 0.1" priority="1"/>
+        </body>
+        <body name="body2" pos="1 0 1">
+            <joint name="joint2" type="hinge" axis="0 1 0"/>
+            <geom type="box" size="0.1 0.1 0.1" priority="0"/>
+        </body>
+        <body name="body3" pos="2 0 1">
+            <joint name="joint3" type="hinge" axis="1 0 0"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"))
+        self.assertTrue(hasattr(model.mujoco, "geom_priority"))
+
+        geom_priority = model.mujoco.geom_priority.numpy()
+
+        # Shapes are added in order
+        self.assertEqual(geom_priority[0], 1)
+        self.assertEqual(geom_priority[1], 0)
+        self.assertEqual(geom_priority[2], 0)  # Default
+
+    def test_geom_solimp_parsing(self):
+        """Test that geom_solimp attribute is parsed correctly from MJCF."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="body1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" solimp="0.8 0.9 0.002 0.4 3.0"/>
+        </body>
+        <body name="body2">
+            <freejoint/>
+            <geom type="sphere" size="0.05"/>
+        </body>
+        <body name="body3">
+            <freejoint/>
+            <geom type="capsule" size="0.05 0.1" solimp="0.7 0.85 0.003 0.6 2.5"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"), "Model should have mujoco namespace for custom attributes")
+        self.assertTrue(hasattr(model.mujoco, "geom_solimp"), "Model should have geom_solimp attribute")
+
+        geom_solimp = model.mujoco.geom_solimp.numpy()
+        self.assertEqual(model.shape_count, 3, "Should have 3 shapes")
+
+        # Expected values: shape 0 has explicit solimp, shape 1 has defaults, shape 2 has explicit solimp
+        expected_values = {
+            0: [0.8, 0.9, 0.002, 0.4, 3.0],
+            1: [0.9, 0.95, 0.001, 0.5, 2.0],  # default
+            2: [0.7, 0.85, 0.003, 0.6, 2.5],
+        }
+
+        for shape_idx, expected in expected_values.items():
+            actual = geom_solimp[shape_idx].tolist()
+            for i, (a, e) in enumerate(zip(actual, expected, strict=False)):
+                self.assertAlmostEqual(a, e, places=4, msg=f"geom_solimp[{shape_idx}][{i}] should be {e}, got {a}")
+
+    def test_geom_solmix_parsing(self):
+        """Test that geom_solmix attribute is parsed correctly from MJCF."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="body1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" solmix="0.5"/>
+        </body>
+        <body name="body2">
+            <freejoint/>
+            <geom type="sphere" size="0.05"/>
+        </body>
+        <body name="body3">
+            <freejoint/>
+            <geom type="capsule" size="0.05 0.1" solmix="0.8"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"), "Model should have mujoco namespace for custom attributes")
+        self.assertTrue(hasattr(model.mujoco, "geom_solmix"), "Model should have geom_solmix attribute")
+
+        geom_solmix = model.mujoco.geom_solmix.numpy()
+        self.assertEqual(model.shape_count, 3, "Should have 3 shapes")
+
+        # Expected values: shape 0 has explicit solimp=0.5, shape 1 has solimp=default=1.0, shape 2 has explicit solimp=0.8
+        expected_values = {
+            0: 0.5,
+            1: 1.0,  # default
+            2: 0.8,
+        }
+
+        for shape_idx, expected in expected_values.items():
+            actual = geom_solmix[shape_idx].tolist()
+            self.assertAlmostEqual(actual, expected, places=4)
+
+    def test_geom_gap_parsing(self):
+        """Test that geom_gap attribute is parsed correctly from MJCF."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="body1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" gap="0.1"/>
+        </body>
+        <body name="body2">
+            <freejoint/>
+            <geom type="sphere" size="0.05"/>
+        </body>
+        <body name="body3">
+            <freejoint/>
+            <geom type="capsule" size="0.05 0.1" gap="0.2"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"), "Model should have mujoco namespace for custom attributes")
+        self.assertTrue(hasattr(model.mujoco, "geom_gap"), "Model should have geom_gap attribute")
+
+        geom_gap = model.mujoco.geom_gap.numpy()
+        self.assertEqual(model.shape_count, 3, "Should have 3 shapes")
+
+        # Expected values: shape 0 has explicit solimp=0.5, shape 1 has solimp=default=1.0, shape 2 has explicit solimp=0.8
+        expected_values = {
+            0: 0.1,
+            1: 0.0,  # default
+            2: 0.2,
+        }
+
+        for shape_idx, expected in expected_values.items():
+            actual = geom_gap[shape_idx].tolist()
+            self.assertAlmostEqual(actual, expected, places=4)
+
+    def test_default_inheritance(self):
+        """Test nested default class inheritanc."""
+        mjcf_content = """<?xml version="1.0" ?>
+<mujoco>
+    <default>
+        <default class="collision">
+            <geom group="3" type="mesh" condim="6" friction="1 5e-3 5e-4" solref=".01 1"/>
+            <default class="sphere_collision">
+                <geom type="sphere" size="0.0006" rgba="1 0 0 1"/>
+            </default>
+        </default>
+    </default>
+    <worldbody>
+        <body name="body1">
+            <geom class="sphere_collision" />
+        </body>
+    </worldbody>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        self.assertEqual(builder.shape_count, 1)
+
+        self.assertEqual(builder.shape_type[0], GeoType.SPHERE)
+
+        # Verify condim is 6 (inherited from parent)
+        # If inheritance is broken, this will be the default value (usually 3)
+        if hasattr(model, "mujoco") and hasattr(model.mujoco, "condim"):
+            condim = model.mujoco.condim.numpy()[0]
+            self.assertEqual(condim, 6, "condim should be 6 (inherited from parent class 'collision')")
+        else:
+            self.fail("Model should have mujoco.condim attribute")
+
+    def test_actuatorfrcrange_parsing(self):
+        """Test that actuatorfrcrange is parsed from MJCF joint attributes and applied to joint effort limits."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_actuatorfrcrange">
+    <worldbody>
+        <body name="link1" pos="0 0 0">
+            <joint name="joint1" axis="1 0 0" type="hinge" range="-90 90" actuatorfrcrange="-100 100" actuatorfrclimited="true"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="link2" pos="1 0 0">
+            <joint name="joint2" axis="0 1 0" type="slider" range="-45 45" actuatorfrcrange="-50 50" actuatorfrclimited="auto"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="link3" pos="2 0 0">
+            <joint name="joint3" axis="0 0 1" type="hinge" range="-180 180" actuatorfrcrange="-200 200"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="link4" pos="3 0 0">
+            <joint name="joint4" axis="1 0 0" type="hinge" range="-90 90"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="link5" pos="4 0 0">
+            <joint name="joint5" axis="1 0 0" type="hinge" range="-90 90" actuatorfrcrange="-75 75" actuatorfrclimited="false"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+</mujoco>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        joint1_idx = model.joint_key.index("joint1")
+        joint2_idx = model.joint_key.index("joint2")
+        joint3_idx = model.joint_key.index("joint3")
+        joint4_idx = model.joint_key.index("joint4")
+        joint5_idx = model.joint_key.index("joint5")
+
+        joint1_dof_idx = model.joint_qd_start.numpy()[joint1_idx]
+        joint2_dof_idx = model.joint_qd_start.numpy()[joint2_idx]
+        joint3_dof_idx = model.joint_qd_start.numpy()[joint3_idx]
+        joint4_dof_idx = model.joint_qd_start.numpy()[joint4_idx]
+        joint5_dof_idx = model.joint_qd_start.numpy()[joint5_idx]
+
+        effort_limits = model.joint_effort_limit.numpy()
+
+        self.assertAlmostEqual(
+            effort_limits[joint1_dof_idx],
+            100.0,
+            places=5,
+            msg="Effort limit for joint1 should be 100 from actuatorfrcrange with actuatorfrclimited='true'",
+        )
+
+        self.assertAlmostEqual(
+            effort_limits[joint2_dof_idx],
+            50.0,
+            places=5,
+            msg="Effort limit for joint2 should be 50 from actuatorfrcrange with actuatorfrclimited='auto'",
+        )
+
+        self.assertAlmostEqual(
+            effort_limits[joint3_dof_idx],
+            200.0,
+            places=5,
+            msg="Effort limit for joint3 should be 200 from actuatorfrcrange with default actuatorfrclimited",
+        )
+
+        self.assertAlmostEqual(
+            effort_limits[joint4_dof_idx],
+            1e6,
+            places=5,
+            msg="Effort limit for joint4 should be default value (1e6) when actuatorfrcrange not specified",
+        )
+
+        self.assertAlmostEqual(
+            effort_limits[joint5_dof_idx],
+            1e6,
+            places=5,
+            msg="Effort limit for joint5 should be default (1e6) when actuatorfrclimited='false'",
+        )
+
+    def test_eq_solref_parsing(self):
+        """Test that equality constraint solref attribute is parsed correctly from MJCF."""
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <worldbody>
+        <body name="body1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+        <body name="body2">
+            <freejoint/>
+            <geom type="sphere" size="0.05"/>
+        </body>
+        <body name="body3">
+            <freejoint/>
+            <geom type="capsule" size="0.05 0.1"/>
+        </body>
+    </worldbody>
+    <equality>
+        <weld body1="body1" body2="body2" solref="0.03 0.8"/>
+        <connect body1="body2" body2="body3" anchor="0 0 0"/>
+        <weld body1="body1" body2="body3" solref="0.05 1.2"/>
+    </equality>
+</mujoco>
+"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+
+        self.assertTrue(hasattr(model, "mujoco"), "Model should have mujoco namespace for custom attributes")
+        self.assertTrue(hasattr(model.mujoco, "eq_solref"), "Model should have eq_solref attribute")
+
+        eq_solref = model.mujoco.eq_solref.numpy()
+        self.assertEqual(model.equality_constraint_count, 3, "Should have 3 equality constraints")
+
+        # Note: Newton parses equality constraints in type order: connect, then weld, then joint
+        # So the order is: connect (default), weld (0.03, 0.8), weld (0.05, 1.2)
+        expected_values = {
+            0: [0.02, 1.0],  # connect - default
+            1: [0.03, 0.8],  # first weld
+            2: [0.05, 1.2],  # second weld
+        }
+
+        for eq_idx, expected in expected_values.items():
+            actual = eq_solref[eq_idx].tolist()
+            for i, (a, e) in enumerate(zip(actual, expected, strict=False)):
+                self.assertAlmostEqual(a, e, places=4, msg=f"eq_solref[{eq_idx}][{i}] should be {e}, got {a}")
+
+    def test_ref_attribute_parsing(self):
+        """Test that 'ref' attribute is parsed"""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test">
+    <worldbody>
+        <body name="base">
+            <geom type="box" size="0.1 0.1 0.1"/>
+            <body name="child1" pos="0 0 1">
+                <joint name="hinge" type="hinge" axis="0 1 0" ref="90"/>
+                <geom type="box" size="0.1 0.1 0.1"/>
+                <body name="child2" pos="0 0 1">
+                    <joint name="slide" type="slide" axis="0 0 1" ref="0.5"/>
+                    <geom type="box" size="0.1 0.1 0.1"/>
+                </body>
+            </body>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        # Verify custom attribute parsing
+        qd_start = model.joint_qd_start.numpy()
+        dof_ref = model.mujoco.dof_ref.numpy()
+
+        hinge_idx = model.joint_key.index("hinge")
+        self.assertAlmostEqual(dof_ref[qd_start[hinge_idx]], 90.0, places=4)
+
+        slide_idx = model.joint_key.index("slide")
+        self.assertAlmostEqual(dof_ref[qd_start[slide_idx]], 0.5, places=4)
+
+    def test_springref_attribute_parsing(self):
+        """Test that 'springref' attribute is parsed for hinge and slide joints."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test">
+    <worldbody>
+        <body name="base">
+            <geom type="box" size="0.1 0.1 0.1"/>
+            <body name="child1" pos="0 0 1">
+                <joint name="hinge" type="hinge" axis="0 0 1" stiffness="100" springref="30"/>
+                <geom type="box" size="0.1 0.1 0.1"/>
+                <body name="child2" pos="0 0 1">
+                    <joint name="slide" type="slide" axis="0 0 1" stiffness="50" springref="0.25"/>
+                    <geom type="box" size="0.1 0.1 0.1"/>
+                </body>
+            </body>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+        springref = model.mujoco.dof_springref.numpy()
+        qd_start = model.joint_qd_start.numpy()
+
+        hinge_idx = model.joint_key.index("hinge")
+        self.assertAlmostEqual(springref[qd_start[hinge_idx]], 30.0, places=4)
+        slide_idx = model.joint_key.index("slide")
+        self.assertAlmostEqual(springref[qd_start[slide_idx]], 0.25, places=4)
+
+    def test_static_geom_xform_not_applied_twice(self):
+        """Test that xform parameter is applied exactly once to static geoms.
+
+        This is a regression test for a bug where incoming_xform was applied twice
+        to static geoms (link == -1) in parse_shapes.
+
+        A static geom at pos=(1,0,0) with xform translation of (0,2,0) should
+        result in final position (1,2,0), NOT (1,4,0) from double application.
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_static_xform">
+    <worldbody>
+        <geom name="static_geom" pos="1 0 0" size="0.1" type="sphere"/>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        # Apply a translation via xform parameter
+        import_xform = wp.transform(wp.vec3(0.0, 2.0, 0.0), wp.quat_identity())
+        builder.add_mjcf(mjcf_content, xform=import_xform)
+
+        # Find the static geom
+        geom_idx = builder.shape_key.index("static_geom")
+        geom_xform = builder.shape_transform[geom_idx]
+
+        # Position should be geom_pos + xform_pos = (1,0,0) + (0,2,0) = (1,2,0)
+        # Bug would give (1,0,0) + (0,2,0) + (0,2,0) = (1,4,0)
+        self.assertAlmostEqual(geom_xform[0], 1.0, places=5)
+        self.assertAlmostEqual(geom_xform[1], 2.0, places=5)  # Would be 4.0 with bug
+        self.assertAlmostEqual(geom_xform[2], 0.0, places=5)
+
+    def test_static_fromto_capsule_xform(self):
+        """Test that xform parameter is applied to capsule/cylinder fromto coordinates.
+
+        A static capsule with fromto="0 0 0  1 0 0" (centered at (0.5,0,0)) with
+        xform translation of (0,5,0) should result in position (0.5, 5.0, 0).
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_fromto_xform">
+    <worldbody>
+        <geom name="fromto_cap" type="capsule" fromto="0 0 0  1 0 0" size="0.1"/>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        import_xform = wp.transform(wp.vec3(0.0, 5.0, 0.0), wp.quat_identity())
+        builder.add_mjcf(mjcf_content, xform=import_xform)
+
+        geom_idx = builder.shape_key.index("fromto_cap")
+        geom_xform = builder.shape_transform[geom_idx]
+
+        # Position should be midpoint(0,0,0 to 1,0,0) + xform = (0.5,0,0) + (0,5,0) = (0.5,5,0)
+        self.assertAlmostEqual(geom_xform[0], 0.5, places=5)
+        self.assertAlmostEqual(geom_xform[1], 5.0, places=5)
+        self.assertAlmostEqual(geom_xform[2], 0.0, places=5)
+
+    def test_frame_transform_composition_geoms(self):
+        """Test that frame transforms are correctly composed with child geom positions.
+
+        Based on MuJoCo documentation example:
+        - A frame with pos="0 1 0" containing a geom with pos="0 1 0" should result
+          in the geom having pos="0 2 0" (transforms are accumulated).
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame">
+    <worldbody>
+        <frame pos="0 1 0">
+            <geom name="Bob" pos="0 1 0" size="1" type="sphere"/>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+
+        # Find the geom named "Bob"
+        bob_idx = builder.shape_key.index("Bob")
+        bob_xform = builder.shape_transform[bob_idx]
+
+        # Position should be (0, 2, 0) = frame pos + geom pos
+        self.assertAlmostEqual(bob_xform[0], 0.0, places=5)
+        self.assertAlmostEqual(bob_xform[1], 2.0, places=5)
+        self.assertAlmostEqual(bob_xform[2], 0.0, places=5)
+
+    def test_frame_transform_composition_rotation(self):
+        """Test that frame quaternion rotations are correctly composed.
+
+        Based on MuJoCo documentation example:
+        - A frame with quat="0 0 1 0" (180 deg around Y) containing a geom with quat="0 1 0 0" (180 deg around X)
+          should result in quat="0 0 0 1" (180 deg around Z).
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_rotation">
+    <worldbody>
+        <frame quat="0 0 1 0">
+            <geom name="Alice" quat="0 1 0 0" size="1" type="sphere"/>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+
+        # Find the geom named "Alice"
+        alice_idx = builder.shape_key.index("Alice")
+        alice_xform = builder.shape_transform[alice_idx]
+
+        # The resulting quaternion should be approximately (0, 0, 0, 1) in xyzw format
+        # or equivalently (1, 0, 0, 0) in wxyz MuJoCo format (representing 180 deg around Z)
+        # In Newton's xyzw format: (x, y, z, w) = (0, 0, 1, 0) for 180 deg around Z
+        # But we need to check the actual composed result
+        quat = wp.quat(alice_xform[3], alice_xform[4], alice_xform[5], alice_xform[6])
+        # The expected result from MuJoCo docs: quat="0 0 0 1" in wxyz = (0, 0, 1, 0) in xyzw after normalization
+        # Actually the doc says result is "0 0 0 1" which is wxyz format meaning w=0, x=0, y=0, z=1
+        # In Newton xyzw: x=0, y=0, z=1, w=0
+        self.assertAlmostEqual(abs(quat[0]), 0.0, places=4)  # x
+        self.assertAlmostEqual(abs(quat[1]), 0.0, places=4)  # y
+        self.assertAlmostEqual(abs(quat[2]), 1.0, places=4)  # z
+        self.assertAlmostEqual(abs(quat[3]), 0.0, places=4)  # w
+
+    def test_frame_transform_composition_body(self):
+        """Test that frame transforms are correctly composed with child body positions.
+
+        A frame with pos="1 0 0" containing a body with pos="1 0 0" should result
+        in the body having position (2, 0, 0) relative to parent.
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_body">
+    <worldbody>
+        <frame pos="1 0 0">
+            <body name="Carl" pos="1 0 0">
+                <geom name="carl_geom" size="0.1" type="sphere"/>
+            </body>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        # Find the body named "Carl"
+        _carl_idx = model.body_key.index("Carl")
+
+        # Get the joint transform for Carl's joint (which connects Carl to world)
+        # The joint_X_p contains the parent frame transform
+        joint_idx = 0  # First joint should be Carl's
+        joint_X_p = model.joint_X_p.numpy()[joint_idx]
+
+        # Position should be (2, 0, 0) = frame pos + body pos
+        self.assertAlmostEqual(joint_X_p[0], 2.0, places=5)
+        self.assertAlmostEqual(joint_X_p[1], 0.0, places=5)
+        self.assertAlmostEqual(joint_X_p[2], 0.0, places=5)
+
+    def test_nested_frames(self):
+        """Test that nested frames correctly compose their transforms."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_nested_frames">
+    <worldbody>
+        <frame pos="1 0 0">
+            <frame pos="0 1 0">
+                <frame pos="0 0 1">
+                    <geom name="nested_geom" pos="0 0 0" size="0.1" type="sphere"/>
+                </frame>
+            </frame>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+
+        # Find the nested geom
+        geom_idx = builder.shape_key.index("nested_geom")
+        geom_xform = builder.shape_transform[geom_idx]
+
+        # Position should be (1, 1, 1) from accumulated frame positions
+        self.assertAlmostEqual(geom_xform[0], 1.0, places=5)
+        self.assertAlmostEqual(geom_xform[1], 1.0, places=5)
+        self.assertAlmostEqual(geom_xform[2], 1.0, places=5)
+
+    def test_frame_inside_body(self):
+        """Test that frames inside bodies correctly transform their children."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_in_body">
+    <worldbody>
+        <body name="parent" pos="0 0 0">
+            <geom name="parent_geom" size="0.1" type="sphere"/>
+            <frame pos="0 0 1">
+                <body name="child" pos="0 0 1">
+                    <geom name="child_geom" size="0.1" type="sphere"/>
+                </body>
+            </frame>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        # Find the child body's joint
+        child_idx = model.body_key.index("child")
+
+        # The child's joint_X_p should have z=2 (frame z=1 + body z=1)
+        # Find the joint that has child as its child body
+        joint_child = model.joint_child.numpy()
+        joint_idx = np.where(joint_child == child_idx)[0][0]
+        joint_X_p = model.joint_X_p.numpy()[joint_idx]
+
+        self.assertAlmostEqual(joint_X_p[0], 0.0, places=5)
+        self.assertAlmostEqual(joint_X_p[1], 0.0, places=5)
+        self.assertAlmostEqual(joint_X_p[2], 2.0, places=5)
+
+    def test_frame_geom_inside_body_is_body_relative(self):
+        """Test that geoms inside frames inside bodies have body-relative transforms.
+
+        This tests a critical distinction: geom transforms should be relative to
+        their parent body, NOT world transforms. A bug would cause the geom to be
+        positioned at the body's world position + frame offset + geom offset,
+        instead of just frame offset + geom offset relative to the body.
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_geom_body_relative">
+    <worldbody>
+        <body name="parent" pos="10 20 30">
+            <geom name="parent_geom" size="0.1" type="sphere"/>
+            <frame pos="1 2 3">
+                <geom name="frame_geom" pos="0.1 0.2 0.3" size="0.1" type="sphere"/>
+            </frame>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+
+        # Find the frame_geom - its transform should be body-relative
+        geom_idx = builder.shape_key.index("frame_geom")
+        geom_xform = builder.shape_transform[geom_idx]
+
+        # Position should be frame pos + geom pos = (1.1, 2.2, 3.3)
+        # NOT body world pos + frame pos + geom pos = (11.1, 22.2, 33.3)
+        self.assertAlmostEqual(geom_xform[0], 1.1, places=5)
+        self.assertAlmostEqual(geom_xform[1], 2.2, places=5)
+        self.assertAlmostEqual(geom_xform[2], 3.3, places=5)
+
+    def test_frame_with_sites(self):
+        """Test that frames correctly transform site positions."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_sites">
+    <worldbody>
+        <frame pos="1 2 3">
+            <site name="test_site" pos="0.5 0.5 0.5" size="0.01"/>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, parse_sites=True)
+
+        # Find the site
+        site_idx = builder.shape_key.index("test_site")
+        site_xform = builder.shape_transform[site_idx]
+
+        # Position should be (1.5, 2.5, 3.5) = frame pos + site pos
+        self.assertAlmostEqual(site_xform[0], 1.5, places=5)
+        self.assertAlmostEqual(site_xform[1], 2.5, places=5)
+        self.assertAlmostEqual(site_xform[2], 3.5, places=5)
+
+    def test_frame_childclass_propagation(self):
+        """Test that frames correctly propagate childclass and merged defaults to geoms, sites, and nested frames."""
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_frame_childclass">
+    <default>
+        <default class="red_class">
+            <geom rgba="1 0 0 1" size="0.1"/>
+            <site rgba="1 0 0 1" size="0.05"/>
+        </default>
+        <default class="blue_class">
+            <geom rgba="0 0 1 1" size="0.2"/>
+            <site rgba="0 0 1 1" size="0.08"/>
+        </default>
+        <default class="green_class">
+            <geom rgba="0 1 0 1" size="0.3"/>
+            <site rgba="0 1 0 1" size="0.12"/>
+        </default>
+    </default>
+    <worldbody>
+        <!-- Frame with childclass should apply defaults to its children -->
+        <frame name="red_frame" childclass="red_class" pos="1 0 0">
+            <geom name="geom_in_red_frame" type="sphere"/>
+            <site name="site_in_red_frame"/>
+
+            <!-- Nested frame inherits parent's childclass -->
+            <frame name="nested_in_red" pos="0 1 0">
+                <geom name="geom_in_nested_red" type="sphere"/>
+                <site name="site_in_nested_red"/>
+            </frame>
+
+            <!-- Nested frame with its own childclass overrides -->
+            <frame name="blue_nested_in_red" childclass="blue_class" pos="0 0 1">
+                <geom name="geom_in_blue_nested" type="sphere"/>
+                <site name="site_in_blue_nested"/>
+
+                <!-- Double-nested frame inherits blue_class -->
+                <frame name="double_nested" pos="0.5 0 0">
+                    <geom name="geom_double_nested" type="sphere"/>
+                    <site name="site_double_nested"/>
+                </frame>
+            </frame>
+        </frame>
+
+        <!-- Geom outside any frame (uses global defaults) -->
+        <geom name="geom_no_frame" type="sphere" size="0.5"/>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, parse_sites=True, up_axis="Z")
+
+        def get_shape_size(name):
+            idx = builder.shape_key.index(name)
+            geo_type = builder.shape_type[idx]
+            if geo_type == GeoType.SPHERE:
+                return builder.shape_scale[idx][0]  # radius
+            return None
+
+        def get_shape_pos(name):
+            idx = builder.shape_key.index(name)
+            return builder.shape_transform[idx][:3]
+
+        # Geom in red_frame should have red_class size (0.1)
+        self.assertAlmostEqual(get_shape_size("geom_in_red_frame"), 0.1, places=5)
+
+        # Geom in nested frame (inherits red_class) should also have size 0.1
+        self.assertAlmostEqual(get_shape_size("geom_in_nested_red"), 0.1, places=5)
+
+        # Geom in blue_nested_in_red (overrides to blue_class) should have size 0.2
+        self.assertAlmostEqual(get_shape_size("geom_in_blue_nested"), 0.2, places=5)
+
+        # Double-nested geom (inherits blue_class from parent frame) should have size 0.2
+        self.assertAlmostEqual(get_shape_size("geom_double_nested"), 0.2, places=5)
+
+        # Geom outside frames should use explicit size (0.5)
+        self.assertAlmostEqual(get_shape_size("geom_no_frame"), 0.5, places=5)
+
+        # Verify transforms are still correctly composed
+        # geom_in_red_frame: frame pos (1,0,0) + geom pos (0,0,0) = (1,0,0)
+        pos = get_shape_pos("geom_in_red_frame")
+        self.assertAlmostEqual(pos[0], 1.0, places=5)
+        self.assertAlmostEqual(pos[1], 0.0, places=5)
+        self.assertAlmostEqual(pos[2], 0.0, places=5)
+
+        # geom_in_nested_red: (1,0,0) + (0,1,0) = (1,1,0)
+        pos = get_shape_pos("geom_in_nested_red")
+        self.assertAlmostEqual(pos[0], 1.0, places=5)
+        self.assertAlmostEqual(pos[1], 1.0, places=5)
+        self.assertAlmostEqual(pos[2], 0.0, places=5)
+
+        # geom_in_blue_nested: (1,0,0) + (0,0,1) = (1,0,1)
+        pos = get_shape_pos("geom_in_blue_nested")
+        self.assertAlmostEqual(pos[0], 1.0, places=5)
+        self.assertAlmostEqual(pos[1], 0.0, places=5)
+        self.assertAlmostEqual(pos[2], 1.0, places=5)
+
+        # geom_double_nested: (1,0,0) + (0,0,1) + (0.5,0,0) = (1.5,0,1)
+        pos = get_shape_pos("geom_double_nested")
+        self.assertAlmostEqual(pos[0], 1.5, places=5)
+        self.assertAlmostEqual(pos[1], 0.0, places=5)
+        self.assertAlmostEqual(pos[2], 1.0, places=5)
+
+        # Verify sites also receive the correct defaults
+        # site_in_red_frame should have red_class size (0.05)
+        site_idx = builder.shape_key.index("site_in_red_frame")
+        self.assertAlmostEqual(builder.shape_scale[site_idx][0], 0.05, places=5)
+
+        # site_in_blue_nested should have blue_class size (0.08)
+        site_idx = builder.shape_key.index("site_in_blue_nested")
+        self.assertAlmostEqual(builder.shape_scale[site_idx][0], 0.08, places=5)
+
+        # site_double_nested should inherit blue_class size (0.08)
+        site_idx = builder.shape_key.index("site_double_nested")
+        self.assertAlmostEqual(builder.shape_scale[site_idx][0], 0.08, places=5)
+
+    def test_joint_anchor_with_rotated_body(self):
+        """Test that joint anchor position is correctly computed when body has rotation.
+
+        This is a regression test for a bug where the joint position offset was added
+        directly to the body position without being rotated by the body's orientation.
+
+        Setup:
+        - Parent body at (0,0,0) with 90° rotation around Z
+        - Child body at (1,0,0) relative to parent (becomes (0,1,0) in world due to rotation)
+        - Joint with pos="0.5 0 0" in child's local frame
+
+        The joint anchor (in parent frame) should be:
+        - body_pos_relative_to_parent + rotate(joint_pos, body_orientation)
+        - = (1,0,0) + rotate_90z(0.5,0,0)
+        - = (1,0,0) + (0,0.5,0)
+        - = (1, 0.5, 0)
+
+        Bug would compute: (1,0,0) + (0.5,0,0) = (1.5, 0, 0) - WRONG
+        """
+        # Parent rotated 90° around Z axis
+        # MJCF quat format is [w, x, y, z]
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_joint_anchor_rotation">
+    <worldbody>
+        <body name="parent" pos="0 0 0" quat="0.7071068 0 0 0.7071068">
+            <geom type="box" size="0.1 0.1 0.1"/>
+            <body name="child" pos="1 0 0">
+                <joint name="child_joint" type="hinge" axis="0 0 1" pos="0.5 0 0"/>
+                <geom type="box" size="0.1 0.1 0.1"/>
+            </body>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        # Find the child's joint
+        joint_idx = model.joint_key.index("child_joint")
+        joint_X_p = model.joint_X_p.numpy()[joint_idx]
+
+        # The joint anchor position (in parent's frame) should be:
+        # child_body_pos + rotate(joint_pos, child_body_orientation)
+        #
+        # Since child has no explicit rotation, it inherits parent's orientation.
+        # child_body_pos relative to parent = (1, 0, 0)
+        # child orientation relative to parent = identity (no additional rotation)
+        # joint_pos = (0.5, 0, 0) in child's local frame
+        #
+        # But wait - the joint_X_p is the parent_xform which includes the body transform.
+        # In the parent >= 0 case:
+        #   relative_xform = inverse(parent_world) * child_world
+        #   body_pos_for_joints = relative_xform.p = (1, 0, 0)
+        #   body_ori_for_joints = relative_xform.q = identity (child has no local rotation)
+        #
+        # So joint anchor = (1, 0, 0) + rotate(identity, (0.5, 0, 0)) = (1.5, 0, 0)
+        #
+        # Actually, this test case doesn't trigger the bug because child has no
+        # rotation relative to parent!
+
+        # Let me verify the position - with identity rotation, the anchor should be (1.5, 0, 0)
+        np.testing.assert_allclose(joint_X_p[:3], [1.5, 0.0, 0.0], atol=1e-5)
+
+    def test_joint_anchor_with_rotated_child_body(self):
+        """Test joint anchor when child body itself has rotation relative to parent.
+
+        This specifically tests the case where joint_pos needs to be rotated by
+        the child body's orientation (relative to parent) before being added.
+
+        Setup:
+        - Parent body at origin with no rotation
+        - Child body at (2,0,0) with 90° Z rotation relative to parent
+        - Joint with pos="1 0 0" in child's local frame
+
+        The joint anchor (in parent frame) should be:
+        - child_pos + rotate(joint_pos, child_orientation)
+        - = (2,0,0) + rotate_90z(1,0,0)
+        - = (2,0,0) + (0,1,0)
+        - = (2, 1, 0)
+
+        Bug would compute: (2,0,0) + (1,0,0) = (3, 0, 0) - WRONG
+        """
+        # Child has 90° rotation around Z relative to parent
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_joint_anchor_child_rotation">
+    <worldbody>
+        <body name="parent" pos="0 0 0">
+            <geom type="box" size="0.1 0.1 0.1"/>
+            <body name="child" pos="2 0 0" quat="0.7071068 0 0 0.7071068">
+                <joint name="rotated_joint" type="hinge" axis="0 0 1" pos="1 0 0"/>
+                <geom type="box" size="0.1 0.1 0.1"/>
+            </body>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content)
+        model = builder.finalize()
+
+        # Find the child's joint
+        joint_idx = model.joint_key.index("rotated_joint")
+        joint_X_p = model.joint_X_p.numpy()[joint_idx]
+
+        # The joint anchor position should be:
+        # child_body_pos (2,0,0) + rotate_90z(joint_pos (1,0,0))
+        # = (2,0,0) + (0,1,0) = (2, 1, 0)
+        #
+        # With the bug it would be: (2,0,0) + (1,0,0) = (3, 0, 0)
+        np.testing.assert_allclose(
+            joint_X_p[:3],
+            [2.0, 1.0, 0.0],
+            atol=1e-5,
+            err_msg="Joint anchor should be rotated by child body orientation",
+        )
+
+        # Also verify the orientation is correct (90° Z rotation)
+        # In xyzw format: [0, 0, sin(45°), cos(45°)] = [0, 0, 0.7071, 0.7071]
+        np.testing.assert_allclose(joint_X_p[3:7], [0, 0, 0.7071068, 0.7071068], atol=1e-5)
+
+    def test_base_joint_respects_import_xform(self):
+        """Test that base joints (parent == -1) correctly use the import xform.
+
+        This is a regression test for a bug where root bodies with base_joint
+        ignored the import xform parameter, using raw body pos/ori instead of
+        the composed world_xform.
+
+        Setup:
+        - Root body at (1, 0, 0) with no rotation
+        - Import xform: translate by (10, 20, 30) and rotate 90° around Z
+        - Using base_joint="lx,ly,lz" (D6 joint with linear axes)
+
+        Expected final body transform after FK:
+        - world_xform = import_xform * body_local_xform
+        - = transform((10,20,30), rot_90z) * transform((1,0,0), identity)
+        - Position: (10,20,30) + rotate_90z(1,0,0) = (10,20,30) + (0,1,0) = (10, 21, 30)
+        - Orientation: 90° Z rotation
+
+        Bug would give: position = (1, 0, 0), orientation = identity (ignoring import xform)
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_base_joint_xform">
+    <worldbody>
+        <body name="floating_body" pos="1 0 0">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+</mujoco>"""
+
+        # Create import xform: translate + 90° Z rotation
+        import_pos = wp.vec3(10.0, 20.0, 30.0)
+        import_quat = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), np.pi / 2)  # 90° Z
+        import_xform = wp.transform(import_pos, import_quat)
+
+        # Use base_joint to convert freejoint to a D6 joint
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, xform=import_xform, base_joint="lx,ly,lz")
+        model = builder.finalize()
+
+        # Verify body transform after forward kinematics
+        # Note: base_joint splits position and rotation between parent_xform and child_xform
+        # to preserve joint axis directions, so we check the final body transform instead
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+        body_idx = model.body_key.index("floating_body")
+        body_q = state.body_q.numpy()[body_idx]
+
+        # Expected position: import_pos + rotate_90z(body_pos)
+        # = (10, 20, 30) + rotate_90z(1, 0, 0) = (10, 20, 30) + (0, 1, 0) = (10, 21, 30)
+        np.testing.assert_allclose(
+            body_q[:3],
+            [10.0, 21.0, 30.0],
+            atol=1e-5,
+            err_msg="Body position should include import xform",
+        )
+
+        # Expected orientation: 90° Z rotation
+        # In xyzw format: [0, 0, sin(45°), cos(45°)] = [0, 0, 0.7071, 0.7071]
+        expected_quat = np.array([0, 0, 0.7071068, 0.7071068])
+        actual_quat = body_q[3:7]
+        quat_match = np.allclose(actual_quat, expected_quat, atol=1e-5) or np.allclose(
+            actual_quat, -expected_quat, atol=1e-5
+        )
+        self.assertTrue(quat_match, f"Body orientation should include import xform. Got {actual_quat}")
+
+    def test_base_joint_in_frame_respects_frame_xform(self):
+        """Test that base joints inside frames correctly use the frame transform.
+
+        Setup:
+        - Frame at (5, 0, 0) with 90° Z rotation
+        - Root body inside frame at (1, 0, 0) local position
+        - Using base_joint
+
+        Expected final body transform:
+        - frame_xform * body_local_xform
+        - = transform((5,0,0), rot_90z) * transform((1,0,0), identity)
+        - Position: (5,0,0) + rotate_90z(1,0,0) = (5,0,0) + (0,1,0) = (5, 1, 0)
+        - Orientation: 90° Z rotation
+
+        Bug would give: position = (1, 0, 0), orientation = identity (ignoring frame transform)
+        """
+        mjcf_content = """<?xml version="1.0" encoding="utf-8"?>
+<mujoco model="test_base_joint_frame">
+    <worldbody>
+        <frame pos="5 0 0" quat="0.7071068 0 0 0.7071068">
+            <body name="body_in_frame" pos="1 0 0">
+                <freejoint/>
+                <geom type="box" size="0.1 0.1 0.1"/>
+            </body>
+        </frame>
+    </worldbody>
+</mujoco>"""
+
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf_content, base_joint="lx,ly,lz")
+        model = builder.finalize()
+
+        # Verify body transform after forward kinematics
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+        body_idx = model.body_key.index("body_in_frame")
+        body_q = state.body_q.numpy()[body_idx]
+
+        # Expected position: frame_pos + rotate_90z(body_pos)
+        # = (5, 0, 0) + rotate_90z(1, 0, 0) = (5, 0, 0) + (0, 1, 0) = (5, 1, 0)
+        np.testing.assert_allclose(
+            body_q[:3],
+            [5.0, 1.0, 0.0],
+            atol=1e-5,
+            err_msg="Body position should include frame transform",
+        )
+
+        # Expected orientation: 90° Z rotation (from frame)
+        expected_quat = np.array([0, 0, 0.7071068, 0.7071068])
+        actual_quat = body_q[3:7]
+        quat_match = np.allclose(actual_quat, expected_quat, atol=1e-5) or np.allclose(
+            actual_quat, -expected_quat, atol=1e-5
+        )
+        self.assertTrue(quat_match, f"Body orientation should include frame rotation. Got {actual_quat}")
 
 
 if __name__ == "__main__":

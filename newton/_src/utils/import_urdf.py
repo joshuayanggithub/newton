@@ -33,6 +33,12 @@ from ..sim.model import ModelAttributeFrequency
 from .import_utils import parse_custom_attributes, sanitize_xml_content
 from .topology import topological_sort
 
+# Optional dependency for robust URI resolution
+try:
+    from resolve_robotics_uri_py import resolve_robotics_uri
+except ImportError:
+    resolve_robotics_uri = None
+
 
 def _download_file(dst, url: str) -> None:
     import requests  # noqa: PLC0415
@@ -57,6 +63,7 @@ def download_asset_tmpfile(url: str):
 def parse_urdf(
     builder: ModelBuilder,
     source: str,
+    *,
     xform: Transform | None = None,
     floating: bool = False,
     base_joint: dict | str | None = None,
@@ -103,12 +110,31 @@ def parse_urdf(
     else:
         xform = wp.transform(*xform) * axis_xform
 
+    source = os.fspath(source) if hasattr(source, "__fspath__") else source
+
+    if source.startswith(("package://", "model://")):
+        if resolve_robotics_uri is not None:
+            try:
+                source = resolve_robotics_uri(source)
+            except FileNotFoundError:
+                raise FileNotFoundError(
+                    f'Could not resolve URDF source URI "{source}". '
+                    f"Check that the package is installed and that relevant environment variables "
+                    f"(ROS_PACKAGE_PATH, AMENT_PREFIX_PATH, GZ_SIM_RESOURCE_PATH, etc.) are set correctly. "
+                    f"See https://github.com/ami-iit/resolve-robotics-uri-py for details."
+                ) from None
+        else:
+            raise ImportError(
+                f'Cannot resolve URDF source URI "{source}" without resolve-robotics-uri-py. '
+                f"Install it with: pip install resolve-robotics-uri-py"
+            )
+
     if os.path.isfile(source):
         file = ET.parse(source)
-        root = file.getroot()
+        urdf_root = file.getroot()
     else:
         xml_content = sanitize_xml_content(source)
-        root = ET.fromstring(xml_content)
+        urdf_root = ET.fromstring(xml_content)
 
     # load joint defaults
     default_joint_limit_lower = builder.default_joint_cfg.limit_lower
@@ -213,19 +239,66 @@ def parse_urdf(
                 filename = mesh.get("filename")
                 if filename is None:
                     continue
-                if filename.startswith("package://"):
-                    fn = filename.replace("package://", "")
-                    package_name = fn.split("/")[0]
-                    urdf_folder = os.path.dirname(source)
-                    # resolve file path from package name, i.e. find
-                    # the package folder from the URDF folder
-                    if package_name in urdf_folder:
-                        filename = os.path.join(urdf_folder[: urdf_folder.rindex(package_name)], fn)
+
+                if filename.startswith(("package://", "model://")):
+                    # Try to resolve package:// or model:// URIs
+                    if resolve_robotics_uri is not None:
+                        # Use the robust resolve-robotics-uri-py library
+                        try:
+                            if filename.startswith("package://"):
+                                fn = filename.replace("package://", "")
+                                package_name = fn.split("/")[0]
+                                parent_urdf_folder = os.path.abspath(
+                                    os.path.join(os.path.abspath(source), os.pardir, os.pardir, os.pardir)
+                                )
+                                package_dirs = [parent_urdf_folder]
+                            else:
+                                package_dirs = []
+                            filename = resolve_robotics_uri(filename, package_dirs=package_dirs)
+                        except FileNotFoundError:
+                            warnings.warn(
+                                f'Warning: could not resolve URI "{filename}". '
+                                f"Check that the package is installed and that relevant environment variables "
+                                f"(ROS_PACKAGE_PATH, AMENT_PREFIX_PATH, GZ_SIM_RESOURCE_PATH, etc.) are set correctly. "
+                                f"See https://github.com/ami-iit/resolve-robotics-uri-py for details.",
+                                stacklevel=2,
+                            )
+                            continue
                     else:
-                        warnings.warn(
-                            f'Warning: package "{package_name}" not found in URDF folder while loading mesh at "{filename}"',
-                            stacklevel=2,
-                        )
+                        # Fallback: basic resolution relative to URDF folder
+                        # Only works if source is a file path (not XML content)
+                        if not os.path.isfile(source):
+                            warnings.warn(
+                                f'Warning: cannot resolve URI "{filename}" when URDF is loaded from XML string. '
+                                f"Load URDF from a file path, or install resolve-robotics-uri-py: "
+                                f"pip install resolve-robotics-uri-py",
+                                stacklevel=2,
+                            )
+                            continue
+                        if filename.startswith("package://"):
+                            fn = filename.replace("package://", "")
+                            package_name = fn.split("/")[0]
+                            urdf_folder = os.path.dirname(source)
+                            # resolve file path from package name, i.e. find
+                            # the package folder from the URDF folder
+                            if package_name in urdf_folder:
+                                filename = os.path.join(urdf_folder[: urdf_folder.rindex(package_name)], fn)
+                            else:
+                                warnings.warn(
+                                    f'Warning: could not resolve package "{package_name}" in URI "{filename}". '
+                                    f"For robust URI resolution, install resolve-robotics-uri-py: "
+                                    f"pip install resolve-robotics-uri-py",
+                                    stacklevel=2,
+                                )
+                                continue
+                        else:
+                            # model:// URIs require the external library
+                            warnings.warn(
+                                f'Warning: cannot resolve model:// URI "{filename}" without resolve-robotics-uri-py. '
+                                f"Install it with: pip install resolve-robotics-uri-py",
+                                stacklevel=2,
+                            )
+                            continue
                 elif filename.startswith(("http://", "https://")):
                     # download mesh
                     # note that the file must be deleted after use
@@ -233,6 +306,7 @@ def parse_urdf(
                     filename = file_tmp.name
                 else:
                     filename = os.path.join(os.path.dirname(source), filename)
+
                 if not os.path.exists(filename):
                     warnings.warn(f"Warning: mesh file {filename} does not exist", stacklevel=2)
                     continue
@@ -273,10 +347,7 @@ def parse_urdf(
 
         return shapes
 
-    builder.add_articulation(
-        key=root.attrib.get("name"),
-        custom_attributes=parse_custom_attributes(root.attrib, builder_custom_attr_articulation, parsing_mode="urdf"),
-    )
+    joint_indices = []  # Collect joint indices as we create them
 
     # add joints
 
@@ -284,7 +355,7 @@ def parse_urdf(
     parent_child_joint = {}
 
     joints = []
-    for joint in root.findall("joint"):
+    for joint in urdf_root.findall("joint"):
         parent = joint.find("parent").get("link")
         child = joint.find("child").get("link")
         joint_custom_attributes = parse_custom_attributes(joint.attrib, builder_custom_attr_joint, parsing_mode="urdf")
@@ -337,12 +408,12 @@ def parse_urdf(
         if bodies_follow_joint_ordering:
             body_order: list[str] = [sorted_joints[0]["parent"]] + [joint["child"] for joint in sorted_joints]
             for body in body_order:
-                urdf_link = root.find(f"link[@name='{body}']")
+                urdf_link = urdf_root.find(f"link[@name='{body}']")
                 if urdf_link is None:
                     raise ValueError(f"Link {body} not found in URDF")
                 urdf_links.append(urdf_link)
     if len(urdf_links) == 0:
-        urdf_links = root.findall("link")
+        urdf_links = urdf_root.findall("link")
 
     # add links and shapes
 
@@ -355,7 +426,7 @@ def parse_urdf(
         name = urdf_link.get("name")
         if name is None:
             raise ValueError("Link has no name")
-        link = builder.add_body(
+        link = builder.add_link(
             key=name,
             custom_attributes=parse_custom_attributes(urdf_link.attrib, builder_custom_attr_body, parsing_mode="urdf"),
         )
@@ -445,14 +516,16 @@ def parse_urdf(
                 "y": [0.0, 1.0, 0.0],
                 "z": [0.0, 0.0, 1.0],
             }
-            builder.add_joint_d6(
-                linear_axes=[ModelBuilder.JointDofConfig(axes[a]) for a in linear_axes],
-                angular_axes=[ModelBuilder.JointDofConfig(axes[a]) for a in angular_axes],
-                parent_xform=base_parent_xform,
-                child_xform=base_child_xform,
-                parent=-1,
-                child=root,
-                key="base_joint",
+            joint_indices.append(
+                builder.add_joint_d6(
+                    linear_axes=[ModelBuilder.JointDofConfig(axes[a]) for a in linear_axes],
+                    angular_axes=[ModelBuilder.JointDofConfig(axes[a]) for a in angular_axes],
+                    parent_xform=base_parent_xform,
+                    child_xform=base_child_xform,
+                    parent=-1,
+                    child=root,
+                    key="base_joint",
+                )
             )
         elif isinstance(base_joint, dict):
             base_joint["parent"] = -1
@@ -460,16 +533,17 @@ def parse_urdf(
             base_joint["parent_xform"] = base_parent_xform
             base_joint["child_xform"] = base_child_xform
             base_joint["key"] = "base_joint"
-            builder.add_joint(**base_joint)
+            joint_indices.append(builder.add_joint(**base_joint))
         else:
             raise ValueError(
                 "base_joint must be a comma-separated string of joint axes or a dict with joint parameters"
             )
     elif floating:
-        builder.add_joint_free(root, key="floating_base")
+        floating_joint_id = builder.add_joint_free(root, key="floating_base")
+        joint_indices.append(floating_joint_id)
 
-        # set dofs to transform
-        start = builder.joint_q_start[root]
+        # set dofs to transform for the floating base joint
+        start = builder.joint_q_start[floating_joint_id]
 
         builder.joint_q[start + 0] = xform.p[0]
         builder.joint_q[start + 1] = xform.p[1]
@@ -480,7 +554,7 @@ def parse_urdf(
         builder.joint_q[start + 5] = xform.q[2]
         builder.joint_q[start + 6] = xform.q[3]
     else:
-        builder.add_joint_fixed(-1, root, parent_xform=xform, key="fixed_base")
+        joint_indices.append(builder.add_joint_fixed(-1, root, parent_xform=xform, key="fixed_base"))
 
     # add joints, in the desired order starting from root body
     for joint in sorted_joints:
@@ -505,25 +579,29 @@ def parse_urdf(
         }
 
         if joint["type"] == "revolute" or joint["type"] == "continuous":
-            builder.add_joint_revolute(
-                axis=joint["axis"],
-                target_kd=joint_damping,
-                limit_lower=lower,
-                limit_upper=upper,
-                **joint_params,
+            joint_indices.append(
+                builder.add_joint_revolute(
+                    axis=joint["axis"],
+                    target_kd=joint_damping,
+                    limit_lower=lower,
+                    limit_upper=upper,
+                    **joint_params,
+                )
             )
         elif joint["type"] == "prismatic":
-            builder.add_joint_prismatic(
-                axis=joint["axis"],
-                target_kd=joint_damping,
-                limit_lower=lower * scale,
-                limit_upper=upper * scale,
-                **joint_params,
+            joint_indices.append(
+                builder.add_joint_prismatic(
+                    axis=joint["axis"],
+                    target_kd=joint_damping,
+                    limit_lower=lower * scale,
+                    limit_upper=upper * scale,
+                    **joint_params,
+                )
             )
         elif joint["type"] == "fixed":
-            builder.add_joint_fixed(**joint_params)
+            joint_indices.append(builder.add_joint_fixed(**joint_params))
         elif joint["type"] == "floating":
-            builder.add_joint_free(**joint_params)
+            joint_indices.append(builder.add_joint_free(**joint_params))
         elif joint["type"] == "planar":
             # find plane vectors perpendicular to axis
             axis = np.array(joint["axis"])
@@ -538,25 +616,39 @@ def parse_urdf(
             v = np.cross(axis, u)
             v /= np.linalg.norm(v)
 
-            builder.add_joint_d6(
-                linear_axes=[
-                    ModelBuilder.JointDofConfig(
-                        u,
-                        limit_lower=lower * scale,
-                        limit_upper=upper * scale,
-                        target_kd=joint_damping,
-                    ),
-                    ModelBuilder.JointDofConfig(
-                        v,
-                        limit_lower=lower * scale,
-                        limit_upper=upper * scale,
-                        target_kd=joint_damping,
-                    ),
-                ],
-                **joint_params,
+            joint_indices.append(
+                builder.add_joint_d6(
+                    linear_axes=[
+                        ModelBuilder.JointDofConfig(
+                            u,
+                            limit_lower=lower * scale,
+                            limit_upper=upper * scale,
+                            target_kd=joint_damping,
+                        ),
+                        ModelBuilder.JointDofConfig(
+                            v,
+                            limit_lower=lower * scale,
+                            limit_upper=upper * scale,
+                            target_kd=joint_damping,
+                        ),
+                    ],
+                    **joint_params,
+                )
             )
         else:
             raise Exception("Unsupported joint type: " + joint["type"])
+
+    # Create articulation from all collected joints
+    if joint_indices:
+        articulation_key = urdf_root.attrib.get("name")
+        articulation_custom_attrs = parse_custom_attributes(
+            urdf_root.attrib, builder_custom_attr_articulation, parsing_mode="urdf"
+        )
+        builder.add_articulation(
+            joints=joint_indices,
+            key=articulation_key,
+            custom_attributes=articulation_custom_attrs,
+        )
 
     for i in range(start_shape_count, end_shape_count):
         for j in visual_shapes:

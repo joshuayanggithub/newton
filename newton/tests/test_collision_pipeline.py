@@ -16,6 +16,7 @@
 import unittest
 from enum import IntFlag, auto
 
+import numpy as np
 import warp as wp
 import warp.examples
 
@@ -46,6 +47,8 @@ def type_to_str(shape_type: GeoType):
         return "mesh"
     elif shape_type == GeoType.CONVEX_MESH:
         return "convex_hull"
+    elif shape_type == GeoType.PLANE:
+        return "plane"
     else:
         return "unknown"
 
@@ -61,6 +64,8 @@ class CollisionSetup:
         sim_substeps,
         use_unified_pipeline=False,
         broad_phase_mode=newton.BroadPhaseMode.EXPLICIT,
+        sdf_max_resolution_a=None,
+        sdf_max_resolution_b=None,
     ):
         self.sim_substeps = sim_substeps
         self.frame_dt = 1 / 60
@@ -70,22 +75,22 @@ class CollisionSetup:
         self.shape_type_a = shape_type_a
         self.shape_type_b = shape_type_b
         self.use_unified_pipeline = use_unified_pipeline
+        self.sdf_max_resolution_a = sdf_max_resolution_a
+        self.sdf_max_resolution_b = sdf_max_resolution_b
 
         self.builder = newton.ModelBuilder(gravity=0.0)
-        # Set contact margin to match previous test expectations (was previously passed to collision pipeline)
-        self.builder.rigid_contact_margin = 0.01
-        self.builder.add_articulation()
+        # Set contact margin to match previous test expectations
+        # Note: margins are now summed (margin_a + margin_b), so we use half the previous value
+        self.builder.rigid_contact_margin = 0.005
+
         body_a = self.builder.add_body(xform=wp.transform(wp.vec3(-1.0, 0.0, 0.0)))
-        self.add_shape(shape_type_a, body_a)
-        self.builder.add_joint_free(body_a)
+        self.add_shape(shape_type_a, body_a, sdf_max_resolution=sdf_max_resolution_a)
 
         self.init_velocity = 5.0
         self.builder.joint_qd[0] = self.builder.body_qd[-1][0] = self.init_velocity
 
-        self.builder.add_articulation()
         body_b = self.builder.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, 0.0)))
-        self.add_shape(shape_type_b, body_b)
-        self.builder.add_joint_free(body_b)
+        self.add_shape(shape_type_b, body_b, sdf_max_resolution=sdf_max_resolution_b)
 
         self.model = self.builder.finalize(device=device)
         self.state_0 = self.model.state()
@@ -96,7 +101,6 @@ class CollisionSetup:
         if use_unified_pipeline:
             self.collision_pipeline = newton.CollisionPipelineUnified.from_model(
                 self.model,
-                rigid_contact_max_per_pair=20,
                 broad_phase_mode=broad_phase_mode,
             )
             self.contacts = self.model.collide(self.state_0, collision_pipeline=self.collision_pipeline)
@@ -115,7 +119,7 @@ class CollisionSetup:
                 self.simulate()
             self.graph = capture.graph
 
-    def add_shape(self, shape_type: GeoType, body: int):
+    def add_shape(self, shape_type: GeoType, body: int, sdf_max_resolution: int | None = None):
         if shape_type == GeoType.BOX:
             self.builder.add_shape_box(body, key=type_to_str(shape_type))
         elif shape_type == GeoType.SPHERE:
@@ -130,7 +134,11 @@ class CollisionSetup:
                 vertices, indices = newton.utils.create_box_mesh(extents=(0.5, 0.5, 0.5))
             else:
                 vertices, indices = newton.utils.create_sphere_mesh(radius=0.5)
-            self.builder.add_shape_mesh(body, mesh=newton.Mesh(vertices[:, :3], indices), key=type_to_str(shape_type))
+            # Configure SDF settings if specified
+            cfg = newton.ModelBuilder.ShapeConfig(sdf_max_resolution=sdf_max_resolution)
+            self.builder.add_shape_mesh(
+                body, mesh=newton.Mesh(vertices[:, :3], indices), cfg=cfg, key=type_to_str(shape_type)
+            )
         elif shape_type == GeoType.CONVEX_MESH:
             # Use a sphere mesh as it's already convex
             vertices, indices = newton.utils.create_sphere_mesh(radius=0.5)
@@ -229,7 +237,12 @@ contact_tests = [
     (GeoType.BOX, GeoType.MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
     (GeoType.CAPSULE, GeoType.CAPSULE, TestLevel.VELOCITY_YZ, TestLevel.VELOCITY_LINEAR),
     (GeoType.CAPSULE, GeoType.MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
-    (GeoType.MESH, GeoType.MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
+    (
+        GeoType.MESH,
+        GeoType.MESH,
+        TestLevel.VELOCITY_YZ,
+        TestLevel.VELOCITY_LINEAR,
+    ),
 ]
 
 
@@ -270,7 +283,6 @@ class TestUnifiedCollisionPipeline(unittest.TestCase):
 
 
 # Unified collision pipeline tests - now supports both MESH and CONVEX_MESH
-# Note: MESH vs MESH is not yet supported
 unified_contact_tests = [
     (GeoType.SPHERE, GeoType.SPHERE, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
     (GeoType.SPHERE, GeoType.BOX, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
@@ -283,7 +295,12 @@ unified_contact_tests = [
     (GeoType.CAPSULE, GeoType.CAPSULE, TestLevel.VELOCITY_YZ, TestLevel.VELOCITY_LINEAR),
     (GeoType.CAPSULE, GeoType.MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
     (GeoType.CAPSULE, GeoType.CONVEX_MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
-    # (GeoType.MESH, GeoType.MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),  # Not yet supported
+    (
+        GeoType.MESH,
+        GeoType.MESH,
+        TestLevel.VELOCITY_YZ,
+        TestLevel.VELOCITY_LINEAR,
+    ),
     (GeoType.MESH, GeoType.CONVEX_MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
     (GeoType.CONVEX_MESH, GeoType.CONVEX_MESH, TestLevel.VELOCITY_YZ, TestLevel.STRICT),
 ]
@@ -374,6 +391,254 @@ for shape_type_a, shape_type_b, test_level_a, test_level_b in unified_contact_te
         shape_type_b=shape_type_b,
         test_level_a=test_level_a,
         test_level_b=test_level_b,
+    )
+
+
+# Mesh-mesh collision with different SDF configurations
+# Test all four modes: SDF vs SDF, SDF vs BVH, BVH vs SDF, and BVH vs BVH
+def test_mesh_mesh_sdf_modes(
+    _test,
+    device,
+    sdf_max_resolution_a: int | None,
+    sdf_max_resolution_b: int | None,
+    broad_phase_mode: newton.BroadPhaseMode,
+    tolerance: float = 3e-3,
+):
+    """Test mesh-mesh collision with specific SDF configurations."""
+    viewer = newton.viewer.ViewerNull()
+    setup = CollisionSetup(
+        viewer=viewer,
+        device=device,
+        solver_fn=newton.solvers.SolverXPBD,
+        sim_substeps=10,
+        shape_type_a=GeoType.MESH,
+        shape_type_b=GeoType.MESH,
+        use_unified_pipeline=True,
+        broad_phase_mode=broad_phase_mode,
+        sdf_max_resolution_a=sdf_max_resolution_a,
+        sdf_max_resolution_b=sdf_max_resolution_b,
+    )
+    for _ in range(200):
+        setup.step()
+        setup.render()
+    setup.test(TestLevel.VELOCITY_YZ, 0, tolerance=tolerance)
+    setup.test(
+        TestLevel.VELOCITY_LINEAR, 1, tolerance=tolerance
+    )  # Mesh-mesh contacts induce rotation with small margins
+
+
+# Wrapper functions for different SDF modes
+def test_mesh_mesh_sdf_vs_sdf(_test, device, broad_phase_mode: newton.BroadPhaseMode):
+    """Test mesh-mesh collision where both meshes have SDFs."""
+    # SDF-SDF hydroelastic contacts can have some variability in contact normal direction
+    test_mesh_mesh_sdf_modes(
+        _test, device, sdf_max_resolution_a=8, sdf_max_resolution_b=8, broad_phase_mode=broad_phase_mode, tolerance=0.1
+    )
+
+
+def test_mesh_mesh_sdf_vs_bvh(_test, device, broad_phase_mode: newton.BroadPhaseMode):
+    """Test mesh-mesh collision where first mesh has SDF, second uses BVH."""
+    # Mixed SDF/BVH mode has slightly more asymmetric contact behavior, use higher tolerance
+    test_mesh_mesh_sdf_modes(
+        _test,
+        device,
+        sdf_max_resolution_a=8,
+        sdf_max_resolution_b=None,
+        broad_phase_mode=broad_phase_mode,
+        tolerance=0.2,
+    )
+
+
+def test_mesh_mesh_bvh_vs_sdf(_test, device, broad_phase_mode: newton.BroadPhaseMode):
+    """Test mesh-mesh collision where first mesh uses BVH, second has SDF."""
+    # Mixed SDF/BVH mode has slightly more asymmetric contact behavior, use higher tolerance
+    test_mesh_mesh_sdf_modes(
+        _test,
+        device,
+        sdf_max_resolution_a=None,
+        sdf_max_resolution_b=8,
+        broad_phase_mode=broad_phase_mode,
+        tolerance=0.5,
+    )
+
+
+def test_mesh_mesh_bvh_vs_bvh(_test, device, broad_phase_mode: newton.BroadPhaseMode):
+    """Test mesh-mesh collision where both meshes use BVH (no SDF)."""
+    test_mesh_mesh_sdf_modes(
+        _test, device, sdf_max_resolution_a=None, sdf_max_resolution_b=None, broad_phase_mode=broad_phase_mode
+    )
+
+
+# Add mesh-mesh SDF mode tests for all broad phase modes
+mesh_mesh_sdf_tests = [
+    ("sdf_vs_sdf", test_mesh_mesh_sdf_vs_sdf),
+    ("sdf_vs_bvh", test_mesh_mesh_sdf_vs_bvh),
+    ("bvh_vs_sdf", test_mesh_mesh_bvh_vs_sdf),
+    ("bvh_vs_bvh", test_mesh_mesh_bvh_vs_bvh),
+]
+
+for mode_name, test_func in mesh_mesh_sdf_tests:
+    for broad_phase_name, broad_phase_mode in [
+        ("explicit", newton.BroadPhaseMode.EXPLICIT),
+        ("nxn", newton.BroadPhaseMode.NXN),
+        ("sap", newton.BroadPhaseMode.SAP),
+    ]:
+        add_function_test(
+            TestUnifiedCollisionPipeline,
+            f"test_mesh_mesh_{mode_name}_{broad_phase_name}",
+            test_func,
+            devices=devices,
+            broad_phase_mode=broad_phase_mode,
+            check_output=False,  # Disable output checking due to Warp module loading messages
+        )
+
+
+# ============================================================================
+# Particle-Shape (Soft) Contact Tests
+# ============================================================================
+# These tests verify that particle-shape contacts are correctly generated
+# by both collision pipelines.
+
+
+class TestParticleShapeContacts(unittest.TestCase):
+    pass
+
+
+def test_particle_shape_contacts(test, device, use_unified_pipeline: bool, shape_type: GeoType):
+    """
+    Test that particle-shape contacts are correctly generated.
+
+    Creates a cloth grid (particles) above a shape and verifies that
+    soft contacts are generated when the particles are within contact margin.
+    """
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+
+        # Add a shape for particles to collide with
+        if shape_type == GeoType.PLANE:
+            builder.add_ground_plane()
+        elif shape_type == GeoType.BOX:
+            builder.add_shape_box(
+                body=-1,  # static shape
+                xform=wp.transform(wp.vec3(0.0, 0.0, -0.5), wp.quat_identity()),
+                hx=2.0,
+                hy=2.0,
+                hz=0.5,
+            )
+        elif shape_type == GeoType.SPHERE:
+            builder.add_shape_sphere(
+                body=-1,
+                xform=wp.transform(wp.vec3(0.0, 0.0, -1.0), wp.quat_identity()),
+                radius=1.0,
+            )
+
+        # Add cloth grid (particles) slightly above the shape
+        # Position them within the soft contact margin
+        particle_z = 0.05  # Just above ground plane at z=0
+        soft_contact_margin = 0.1
+        builder.add_cloth_grid(
+            pos=wp.vec3(-0.5, -0.5, particle_z),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=5,
+            dim_y=5,
+            cell_x=0.2,
+            cell_y=0.2,
+            mass=0.1,
+        )
+
+        model = builder.finalize(device=device)
+
+        # Create appropriate collision pipeline
+        if use_unified_pipeline:
+            collision_pipeline = newton.CollisionPipelineUnified.from_model(
+                model,
+                broad_phase_mode=newton.BroadPhaseMode.NXN,
+                soft_contact_margin=soft_contact_margin,
+            )
+        else:
+            collision_pipeline = newton.CollisionPipeline.from_model(
+                model,
+                soft_contact_margin=soft_contact_margin,
+            )
+
+        state = model.state()
+
+        # Run collision detection
+        if use_unified_pipeline:
+            contacts = collision_pipeline.collide(model, state)
+        else:
+            contacts = collision_pipeline.collide(model, state)
+
+        # Verify soft contacts were generated
+        soft_count = contacts.soft_contact_count.numpy()[0]
+
+        # All particles should be within contact margin of the shape
+        # For a 6x6 grid (dim+1), that's 36 particles
+        expected_particle_count = 36
+        test.assertEqual(model.particle_count, expected_particle_count, f"Expected {expected_particle_count} particles")
+
+        # Each particle should generate a contact with the shape
+        test.assertGreater(
+            soft_count,
+            0,
+            f"Expected soft contacts to be generated (got {soft_count})",
+        )
+
+        # Verify contact data is valid
+        if soft_count > 0:
+            contact_particles = contacts.soft_contact_particle.numpy()[:soft_count]
+            contact_shapes = contacts.soft_contact_shape.numpy()[:soft_count]
+            contact_normals = contacts.soft_contact_normal.numpy()[:soft_count]
+
+            # All particle indices should be valid
+            test.assertTrue(
+                (contact_particles >= 0).all() and (contact_particles < model.particle_count).all(),
+                "Contact particle indices should be valid",
+            )
+
+            # All shape indices should be valid
+            test.assertTrue(
+                (contact_shapes >= 0).all() and (contact_shapes < model.shape_count).all(),
+                "Contact shape indices should be valid",
+            )
+
+            # Contact normals should be normalized (or close to it)
+            normal_lengths = np.linalg.norm(contact_normals, axis=1)
+            test.assertTrue(
+                np.allclose(normal_lengths, 1.0, atol=0.01),
+                f"Contact normals should be normalized, got lengths: {normal_lengths}",
+            )
+
+
+# Shape types to test for particle-shape contacts
+particle_shape_tests = [
+    GeoType.PLANE,
+    GeoType.BOX,
+    GeoType.SPHERE,
+]
+
+
+# Add tests for standard collision pipeline
+for shape_type in particle_shape_tests:
+    add_function_test(
+        TestParticleShapeContacts,
+        f"test_particle_{type_to_str(shape_type)}_standard",
+        test_particle_shape_contacts,
+        devices=devices,
+        use_unified_pipeline=False,
+        shape_type=shape_type,
+    )
+
+# Add tests for unified collision pipeline
+for shape_type in particle_shape_tests:
+    add_function_test(
+        TestParticleShapeContacts,
+        f"test_particle_{type_to_str(shape_type)}_unified",
+        test_particle_shape_contacts,
+        devices=devices,
+        use_unified_pipeline=True,
+        shape_type=shape_type,
     )
 
 

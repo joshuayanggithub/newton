@@ -22,7 +22,7 @@ import newton
 from newton.utils import create_plane_mesh
 
 from ..core.types import override
-from .viewer import ViewerBase
+from .viewer import ViewerBase, is_jupyter_notebook
 
 try:
     import rerun as rr
@@ -53,8 +53,12 @@ class ViewerRerun(ViewerBase):
 
     def __init__(
         self,
+        *,
         app_id: str | None = None,
         address: str | None = None,
+        serve_web_viewer: bool = True,
+        web_port: int = 9090,
+        grpc_port: int = 9876,
         keep_historical_data: bool = False,
         keep_scalar_history: bool = True,
         record_to_rrd: str | None = None,
@@ -64,15 +68,20 @@ class ViewerRerun(ViewerBase):
 
         This viewer supports both standalone and Jupyter notebook environments. When an address is provided,
         it connects to that remote rerun server regardless of environment. When address is None, it spawns
-        a local viewer only if not running in a Jupyter notebook (notebooks use show_notebook() instead).
+        a local viewer (web-based or standalone, depending on ``serve_web_viewer`` flag), only if not running in a Jupyter notebook (notebooks use show_notebook() instead).
 
         Args:
             app_id (str | None): Application ID for rerun (defaults to 'newton-viewer').
-                                 Use different IDs to differentiate between parallel simulations.
-            address (str | None): Optional server address to connect to a remote rerun server.
+                                 Use different IDs to differentiate between parallel viewer instances.
+            address (str | None): Optional server address to connect to a remote rerun server via gRPC.
+                                  You will need to start a stand-alone rerun server first, e.g. by typing ``rerun`` in your terminal.
                                   See rerun.io documentation for supported address formats.
                                   If provided, connects to the specified server regardless of environment.
-                                  If None, spawns a local viewer (only outside Jupyter notebooks).
+            serve_web_viewer (bool): If True, serves a web viewer over HTTP on the given ``web_port`` and opens it in the browser.
+                                     If False, spawns a native Rerun viewer (only outside Jupyter notebooks).
+                                     Defaults to True.
+            web_port (int): Port to serve the web viewer on. Only used if ``serve_web_viewer`` is True.
+            grpc_port (int): Port to serve the gRPC server on.
             keep_historical_data (bool): If True, keep historical data in the timeline of the web viewer.
                 If False, the web viewer will only show the current frame to keep the memory usage constant when sending transform updates via :meth:`ViewerRerun.log_state`.
                 This is useful for visualizing long and complex simulations that would quickly fill up the web viewer's memory if the historical data was kept.
@@ -105,12 +114,18 @@ class ViewerRerun(ViewerBase):
         if record_to_rrd is not None:
             rr.save(record_to_rrd, default_blueprint=blueprint)
 
+        self._grpc_server_uri = None
+
         # Launch viewer client
-        self.is_jupyter_notebook = _is_jupyter_notebook()
+        self.is_jupyter_notebook = is_jupyter_notebook()
         if address is not None:
             rr.connect_grpc(address)
         elif not self.is_jupyter_notebook:
-            rr.spawn()
+            if serve_web_viewer:
+                self._grpc_server_uri = rr.serve_grpc(grpc_port=grpc_port, default_blueprint=blueprint)
+                rr.serve_web_viewer(connect_to=self._grpc_server_uri, web_port=web_port)
+            else:
+                rr.spawn(port=grpc_port)
 
         # Make sure the timeline is set up
         rr.set_time("time", timestamp=0.0)
@@ -454,7 +469,7 @@ class ViewerRerun(ViewerBase):
             normals = wp.array(vertices[:, 3:6], dtype=wp.vec3, device=self.device)
             uvs = wp.array(vertices[:, 6:8], dtype=wp.vec2, device=self.device)
             indices = wp.array(indices, dtype=wp.int32, device=self.device)
-            self.log_mesh(name, points, indices, normals, uvs)
+            self.log_mesh(name, points, indices, normals, uvs, hidden=hidden)
         else:
             super().log_geo(name, geo_type, geo_scale, geo_thickness, geo_is_solid, geo_src, hidden)
 
@@ -524,7 +539,7 @@ class ViewerRerun(ViewerBase):
             height (int): Height of the viewer in pixels.
             legacy_notebook_show (bool): Whether to use ``rr.legacy_notebook_show`` instead of ``rr.notebook_show`` for displaying the viewer as static HTML with embedded recording data.
         """
-        if legacy_notebook_show:
+        if legacy_notebook_show and self.is_jupyter_notebook:
             rr.legacy_notebook_show(width=width, height=height, blueprint=self._get_blueprint())
         else:
             rr.notebook_show(width=width, height=height, blueprint=self._get_blueprint())
@@ -534,24 +549,6 @@ class ViewerRerun(ViewerBase):
         Display the viewer in an IPython notebook when the viewer is at the end of a cell.
         """
         self.show_notebook()
-
-
-def _is_jupyter_notebook():
-    try:
-        # Check if get_ipython is defined (available in IPython environments)
-        shell = get_ipython().__class__.__name__
-        if shell == "ZMQInteractiveShell":
-            # This indicates a Jupyter Notebook or JupyterLab environment
-            return True
-        elif shell == "TerminalInteractiveShell":
-            # This indicates a standard IPython terminal
-            return False
-        else:
-            # Other IPython-like environments
-            return False
-    except NameError:
-        # get_ipython is not defined, so it's likely a standard Python script
-        return False
 
 
 @wp.kernel

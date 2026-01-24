@@ -33,11 +33,13 @@ from ..sim.builder import ModelBuilder
 from ..sim.model import ModelAttributeFrequency
 from ..usd import utils as usd
 from ..usd.schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
+from ..usd.schemas import SchemaResolverNewton
 
 
 def parse_usd(
     builder: ModelBuilder,
     source,
+    *,
     xform: Transform | None = None,
     only_load_enabled_rigid_bodies: bool = False,
     only_load_enabled_joints: bool = True,
@@ -65,7 +67,7 @@ def parse_usd(
     See :ref:`usd_parsing` for more information.
 
     Args:
-        builder (ModelBuilder): The :class:`ModelBuilder` to add the bodies and joints to.
+        builder (ModelBuilder): The :class:`~newton.ModelBuilder` to add the bodies and joints to.
         source (str | pxr.Usd.Stage): The file path to the USD file, or an existing USD stage instance.
         xform (Transform): The transform to apply to the entire scene.
         only_load_enabled_rigid_bodies (bool): If True, only rigid bodies which do not have `physics:rigidBodyEnabled` set to False are loaded.
@@ -73,7 +75,7 @@ def parse_usd(
         joint_drive_gains_scaling (float): The default scaling of the PD control gains (stiffness and damping), if not set in the PhysicsScene with as "newton:joint_drive_gains_scaling".
         verbose (bool): If True, print additional information about the parsed USD file. Default is False.
         ignore_paths (List[str]): A list of regular expressions matching prim paths to ignore.
-        cloned_world (str): The prim path of a world which is cloned within this USD file. Siblings of this world prim will not be parsed but instead be replicated via `ModelBuilder.add_builder(builder, xform)` to speed up the loading of many instantiated worlds.
+        cloned_world (str): The prim path of a world which is cloned within this USD file. Siblings of this world prim will not be parsed but instead be replicated via `ModelBuilder.add_world(builder, xform)` to speed up the loading of many instantiated worlds.
         collapse_fixed_joints (bool): If True, fixed joints are removed and the respective bodies are merged. Only considered if not set on the PhysicsScene as "newton:collapse_fixed_joints".
         enable_self_collisions (bool): Determines the default behavior of whether self-collisions are enabled for all shapes within an articulation. If an articulation has the attribute ``physxArticulation:enabledSelfCollisions`` defined, this attribute takes precedence.
         apply_up_axis_from_stage (bool): If True, the up axis of the stage will be used to set :attr:`newton.ModelBuilder.up_axis`. Otherwise, the stage will be rotated such that its up axis aligns with the builder's up axis. Default is False.
@@ -84,8 +86,8 @@ def parse_usd(
         load_sites (bool): If True, sites (prims with MjcSiteAPI) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
         load_visual_shapes (bool): If True, non-physics visual geometry is loaded. If False, visual-only shapes are ignored (sites are still controlled by ``load_sites``). Default is True.
         hide_collision_shapes (bool): If True, collision shapes are hidden. Default is False.
-        mesh_maxhullvert (int): Maximum vertices for convex hull approximation of meshes.
-        schema_resolvers (list[SchemaResolver]): Resolver instances in priority order. Default is no schema resolution.
+        mesh_maxhullvert (int): Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
+        schema_resolvers (list[SchemaResolver]): Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
             These include namespaced attributes such as ``newton:*``, ``physx*``
             (e.g., ``physxScene:*``, ``physxRigidBody:*``, ``physxSDFMeshCollision:*``), and ``mjc:*`` that
@@ -102,39 +104,41 @@ def parse_usd(
         .. list-table::
             :widths: 25 75
 
-            * - "fps"
+            * - ``"fps"``
               - USD stage frames per second
-            * - "duration"
+            * - ``"duration"``
               - Difference between end time code and start time code of the USD stage
-            * - "up_axis"
+            * - ``"up_axis"``
               - :class:`Axis` representing the stage's up axis ("X", "Y", or "Z")
-            * - "path_shape_map"
-              - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`ModelBuilder`
-            * - "path_body_map"
-              - Mapping from prim path (str) of a rigid body prim (e.g. that implements the PhysicsRigidBodyAPI) to the respective body index in :class:`ModelBuilder`
-            * - "path_shape_scale"
+            * - ``"path_body_map"``
+              - Mapping from prim path (str) of a rigid body prim (e.g. that implements the PhysicsRigidBodyAPI) to the respective body index in :class:`~newton.ModelBuilder`
+            * - ``"path_joint_map"``
+              - Mapping from prim path (str) of a joint prim (e.g. that implements the PhysicsJointAPI) to the respective joint index in :class:`~newton.ModelBuilder`
+            * - ``"path_shape_map"``
+              - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`~newton.ModelBuilder`
+            * - ``"path_shape_scale"``
               - Mapping from prim path (str) of the UsdGeom to its respective 3D world scale
-            * - "mass_unit"
+            * - ``"mass_unit"``
               - The stage's Kilograms Per Unit (KGPU) definition (1.0 by default)
-            * - "linear_unit"
+            * - ``"linear_unit"``
               - The stage's Meters Per Unit (MPU) definition (1.0 by default)
-            * - "scene_attributes"
+            * - ``"scene_attributes"``
               - Dictionary of all attributes applied to the PhysicsScene prim
-            * - "collapse_results"
-              - Dictionary returned by :meth:`newton.ModelBuilder.collapse_fixed_joints` if `collapse_fixed_joints` is True, otherwise None.
-            * - "physics_dt"
+            * - ``"collapse_results"``
+              - Dictionary returned by :meth:`newton.ModelBuilder.collapse_fixed_joints` if ``collapse_fixed_joints`` is True, otherwise None.
+            * - ``"physics_dt"``
               - The resolved physics scene time step (float or None)
-            * - "schema_attrs"
+            * - ``"schema_attrs"``
               - Dictionary of collected per-prim schema attributes (dict)
-            * - "max_solver_iterations"
+            * - ``"max_solver_iterations"``
               - The resolved maximum solver iterations (int or None)
-            * - "path_body_relative_transform"
-              - Mapping from prim path to relative transform for bodies merged via `collapse_fixed_joints`
-            * - "path_original_body_map"
-              - Mapping from prim path to original body index before `collapse_fixed_joints`
+            * - ``"path_body_relative_transform"``
+              - Mapping from prim path to relative transform for bodies merged via ``collapse_fixed_joints``
+            * - ``"path_original_body_map"``
+              - Mapping from prim path to original body index before ``collapse_fixed_joints``
     """
     if schema_resolvers is None:
-        schema_resolvers = []
+        schema_resolvers = [SchemaResolverNewton()]
     collect_schema_attrs = len(schema_resolvers) > 0
 
     try:
@@ -142,12 +146,14 @@ def parse_usd(
     except ImportError as e:
         raise ImportError("Failed to import pxr. Please install USD (e.g. via `pip install usd-core`).") from e
 
-    from .topology import topological_sort  # noqa: PLC0415 (circular import)
+    from .topology import topological_sort_undirected  # noqa: PLC0415
 
     @dataclass
     class PhysicsMaterial:
         staticFriction: float = builder.default_shape_cfg.mu
         dynamicFriction: float = builder.default_shape_cfg.mu
+        torsionalFriction: float = builder.default_shape_cfg.torsional_friction
+        rollingFriction: float = builder.default_shape_cfg.rolling_friction
         restitution: float = builder.default_shape_cfg.restitution
         density: float = builder.default_shape_cfg.density
 
@@ -182,10 +188,12 @@ def parse_usd(
 
     if isinstance(source, str):
         stage = Usd.Stage.Open(source, Usd.Stage.LoadAll)
+        _raise_on_stage_errors(stage, source)
     else:
         stage = source
+        _raise_on_stage_errors(stage, "provided stage")
 
-    DegreesToRadian = np.pi / 180
+    DegreesToRadian = float(np.pi / 180)
     mass_unit = 1.0
 
     try:
@@ -211,8 +219,8 @@ def parse_usd(
         cloned_world_paths = []
         # get paths of the siblings of the cloned world
         # and ignore them during parsing, later we use
-        # ModelBuilder.add_builder() to instantiate these
-        # worlds at their respective Xform transforms
+        # ModelBuilder.add_world() to instantiate these
+        # cloned worlds at their respective Xform transforms
         worlds_prim = cloned_world_prim.GetParent()
         for sibling in worlds_prim.GetChildren():
             # print(sibling.GetPath(), usd.get_transform(sibling))
@@ -223,8 +231,8 @@ def parse_usd(
                 ignore_paths.append(p)
 
         # set xform of the cloned world (e.g. "world0") to identity
-        # and later apply this xform via ModelBuilder.add_builder()
-        # to instantiate the world at the correct location
+        # and later apply this xform via ModelBuilder.add_world()
+        # to instantiate the cloned world at the correct location
         UsdGeom.Xform(cloned_world_prim).SetXformOpOrder([])
 
         # create a new builder for the cloned world, then instantiate
@@ -238,11 +246,13 @@ def parse_usd(
     # Initialize schema resolver according to precedence
     R = SchemaResolverManager(schema_resolvers)
 
-    # mapping from prim path to body ID in Warp sim
-    path_body_map = {}
-    # mapping from prim path to shape ID in Warp sim
-    path_shape_map = {}
-    path_shape_scale = {}
+    # mapping from prim path to body index in ModelBuilder
+    path_body_map: dict[str, int] = {}
+    # mapping from prim path to shape index in ModelBuilder
+    path_shape_map: dict[str, int] = {}
+    path_shape_scale: dict[str, wp.vec3] = {}
+    # mapping from prim path to joint index in ModelBuilder
+    path_joint_map: dict[str, int] = {}
 
     physics_scene_prim = None
     physics_dt = None
@@ -254,7 +264,10 @@ def parse_usd(
         has_particle_collision=False,
     )
 
-    def _load_visual_shapes_impl(parent_body_id, prim, incoming_xform: wp.transform):
+    def _load_visual_shapes_impl(
+        parent_body_id: int, prim: Usd.Prim, incoming_xform: wp.transform, incoming_scale: wp.vec3
+    ):
+        """Load visual-only shapes (no collision shapes, no rigid body or mass API schemas applied) for a given prim and its children."""
         if (
             prim.HasAPI(UsdPhysics.RigidBodyAPI)
             or prim.HasAPI(UsdPhysics.MassAPI)
@@ -265,19 +278,24 @@ def parse_usd(
         path_name = str(prim.GetPath())
         if any(re.match(path, path_name) for path in ignore_paths):
             return
-        xform = incoming_xform * usd.get_transform(prim)
+
+        incoming_xform_mat = wp.transform_compose(incoming_xform.p, incoming_xform.q, incoming_scale)
+        xform_mat = incoming_xform_mat @ usd.get_transform_matrix(prim)
+        xform_pos, xform_rot, scale = wp.transform_decompose(xform_mat)
+        xform = wp.transform(xform_pos, xform_rot)
+
         if prim.IsInstance():
             proto = prim.GetPrototype()
             for child in proto.GetChildren():
                 # remap prototype child path to this instance's path (instance proxy)
                 inst_path = child.GetPath().ReplacePrefix(proto.GetPath(), prim.GetPath())
                 inst_child = stage.GetPrimAtPath(inst_path)
-                _load_visual_shapes_impl(parent_body_id, inst_child, xform)
+                _load_visual_shapes_impl(parent_body_id, inst_child, xform, scale)
             return
         type_name = str(prim.GetTypeName()).lower()
         if type_name.endswith("joint"):
             return
-        scale: wp.vec3 = usd.get_scale(prim)
+
         shape_id = -1
 
         # Check if this prim is a site (has MjcSiteAPI applied)
@@ -425,13 +443,14 @@ def parse_usd(
                     print(f"Added visual shape {path_name} ({type_name}) with id {shape_id}.")
 
         for child in prim.GetChildren():
-            _load_visual_shapes_impl(parent_body_id, child, xform)
+            _load_visual_shapes_impl(parent_body_id, child, xform, scale)
 
-    def add_body(prim, xform, key, armature):
+    def add_body(prim: Usd.Prim, xform: wp.transform, key: str, armature: float) -> int:
+        """Add a rigid body to the builder and optionally load its visual shapes and sites among the body prim's children. Returns the resulting body index."""
         # Extract custom attributes for this body
         body_custom_attrs = usd.get_custom_attribute_values(prim, builder_custom_attr_body)
 
-        b = builder.add_body(
+        b = builder.add_link(
             xform=xform,
             key=key,
             armature=armature,
@@ -440,10 +459,18 @@ def parse_usd(
         path_body_map[key] = b
         if load_sites or load_visual_shapes:
             for child in prim.GetChildren():
-                _load_visual_shapes_impl(b, child, wp.transform_identity())
+                _load_visual_shapes_impl(b, child, wp.transform_identity(), wp.vec3(1.0))
         return b
 
-    def parse_body(rigid_body_desc, prim, incoming_xform=None, add_body_to_builder=True):
+    def parse_body(
+        rigid_body_desc: UsdPhysics.RigidBodyDesc,
+        prim: Usd.Prim,
+        incoming_xform: wp.transform | None = None,
+        add_body_to_builder: bool = True,
+    ) -> int | dict[str, Any]:
+        """Parses a rigid body description.
+        If `add_body_to_builder` is True, adds it to the builder and returns the resulting body index.
+        Otherwise returns a dictionary of body data that can be passed to ModelBuilder.add_body()."""
         nonlocal path_body_map
         nonlocal physics_scene_prim
 
@@ -470,7 +497,12 @@ def parse_usd(
                 "armature": body_armature,
             }
 
-    def resolve_joint_parent_child(joint_desc, body_index_map: dict[str, int], get_transforms: bool = True):
+    def resolve_joint_parent_child(
+        joint_desc: UsdPhysics.JointDesc,
+        body_index_map: dict[str, int],
+        get_transforms: bool = True,
+    ):
+        """Resolve the parent and child of a joint and return their parent + child transforms if requested."""
         if get_transforms:
             parent_tf = wp.transform(joint_desc.localPose0Position, usd.from_gfquat(joint_desc.localPose0Orientation))
             child_tf = wp.transform(joint_desc.localPose1Position, usd.from_gfquat(joint_desc.localPose1Orientation))
@@ -485,8 +517,7 @@ def parse_usd(
         # If child_id is -1, swap parent and child
         if child_id == -1:
             if parent_id == -1:
-                warnings.warn(f"Skipping joint {joint_desc.primPath}: both bodies unresolved", stacklevel=2)
-                return
+                raise ValueError(f"Unable to parse joint {joint_desc.primPath}: both bodies unresolved")
             parent_id, child_id = child_id, parent_id
             if get_transforms:
                 parent_tf, child_tf = child_tf, parent_tf
@@ -497,19 +528,25 @@ def parse_usd(
         else:
             return parent_id, child_id
 
-    def parse_joint(joint_desc, joint_path, incoming_xform=None):
+    def parse_joint(
+        joint_desc: UsdPhysics.JointDesc,
+        incoming_xform: wp.transform | None = None,
+    ) -> int | None:
+        """Parse a joint description and add it to the builder. Returns the resulting joint index if successful, None otherwise."""
         if not joint_desc.jointEnabled and only_load_enabled_joints:
-            return
+            return None
         key = joint_desc.type
+        joint_path = str(joint_desc.primPath)
         joint_prim = stage.GetPrimAtPath(joint_desc.primPath)
         # collect engine-specific attributes on the joint prim if requested
         if collect_schema_attrs:
             R.collect_prim_attrs(joint_prim)
-        parent_id, child_id, parent_tf, child_tf = resolve_joint_parent_child(
+        parent_id, child_id, parent_tf, child_tf = resolve_joint_parent_child(  # pyright: ignore[reportAssignmentType]
             joint_desc, path_body_map, get_transforms=True
         )
+
         if incoming_xform is not None:
-            parent_tf = wp.mul(incoming_xform, parent_tf)
+            parent_tf = incoming_xform * parent_tf
 
         joint_armature = R.get_value(
             joint_prim, prim_type=PrimType.JOINT, key="armature", default=default_joint_armature, verbose=verbose
@@ -525,30 +562,34 @@ def parse_usd(
             "child": child_id,
             "parent_xform": parent_tf,
             "child_xform": child_tf,
-            "key": str(joint_path),
+            "key": joint_path,
             "enabled": joint_desc.jointEnabled,
             "custom_attributes": joint_custom_attrs,
         }
 
-        # joint index before insertion
-        joint_index = builder.joint_count
-
+        joint_index: int | None = None
         if key == UsdPhysics.ObjectType.FixedJoint:
-            builder.add_joint_fixed(**joint_params)
+            joint_index = builder.add_joint_fixed(**joint_params)
         elif key == UsdPhysics.ObjectType.RevoluteJoint or key == UsdPhysics.ObjectType.PrismaticJoint:
+            # we need to scale the builder defaults for the joint limits to degrees for revolute joints
+            if key == UsdPhysics.ObjectType.RevoluteJoint:
+                limit_gains_scaling = DegreesToRadian
+            else:
+                limit_gains_scaling = 1.0
+
             # Resolve limit gains with precedence, fallback to builder defaults when missing
             current_joint_limit_ke = R.get_value(
                 joint_prim,
                 prim_type=PrimType.JOINT,
                 key="limit_angular_ke" if key == UsdPhysics.ObjectType.RevoluteJoint else "limit_linear_ke",
-                default=default_joint_limit_ke,
+                default=default_joint_limit_ke * limit_gains_scaling,
                 verbose=verbose,
             )
             current_joint_limit_kd = R.get_value(
                 joint_prim,
                 prim_type=PrimType.JOINT,
                 key="limit_angular_kd" if key == UsdPhysics.ObjectType.RevoluteJoint else "limit_linear_kd",
-                default=default_joint_limit_kd,
+                default=default_joint_limit_kd * limit_gains_scaling,
                 verbose=verbose,
             )
             joint_params["axis"] = usd_axis_to_axis[joint_desc.axis]
@@ -592,7 +633,7 @@ def parse_usd(
             # joint_prim.CreateAttribute(f"state:{dof_type}:physics:velocity", Sdf.ValueTypeNames.Float).Set(0)
 
             if key == UsdPhysics.ObjectType.PrismaticJoint:
-                builder.add_joint_prismatic(**joint_params)
+                joint_index = builder.add_joint_prismatic(**joint_params)
             else:
                 if joint_desc.drive.enabled:
                     joint_params["target_pos"] *= DegreesToRadian
@@ -602,12 +643,12 @@ def parse_usd(
 
                 joint_params["limit_lower"] *= DegreesToRadian
                 joint_params["limit_upper"] *= DegreesToRadian
-                joint_params["limit_ke"] /= DegreesToRadian / joint_drive_gains_scaling
-                joint_params["limit_kd"] /= DegreesToRadian / joint_drive_gains_scaling
+                joint_params["limit_ke"] /= DegreesToRadian
+                joint_params["limit_kd"] /= DegreesToRadian
 
-                builder.add_joint_revolute(**joint_params)
+                joint_index = builder.add_joint_revolute(**joint_params)
         elif key == UsdPhysics.ObjectType.SphericalJoint:
-            builder.add_joint_ball(**joint_params)
+            joint_index = builder.add_joint_ball(**joint_params)
         elif key == UsdPhysics.ObjectType.D6Joint:
             linear_axes = []
             angular_axes = []
@@ -749,23 +790,24 @@ def parse_usd(
                         joint_prim,
                         prim_type=PrimType.JOINT,
                         key=f"limit_{rot_name}_ke",
-                        default=default_joint_limit_ke,
+                        default=default_joint_limit_ke * DegreesToRadian,
                         verbose=verbose,
                     )
                     current_joint_limit_kd = R.get_value(
                         joint_prim,
                         prim_type=PrimType.JOINT,
                         key=f"limit_{rot_name}_kd",
-                        default=default_joint_limit_kd,
+                        default=default_joint_limit_kd * DegreesToRadian,
                         verbose=verbose,
                     )
+
                     angular_axes.append(
                         ModelBuilder.JointDofConfig(
                             axis=_rot_axes[dof],
                             limit_lower=limit_lower * DegreesToRadian,
                             limit_upper=limit_upper * DegreesToRadian,
-                            limit_ke=current_joint_limit_ke / DegreesToRadian / joint_drive_gains_scaling,
-                            limit_kd=current_joint_limit_kd / DegreesToRadian / joint_drive_gains_scaling,
+                            limit_ke=current_joint_limit_ke / DegreesToRadian,
+                            limit_kd=current_joint_limit_kd / DegreesToRadian,
                             target_pos=target_pos * DegreesToRadian,
                             target_vel=target_vel * DegreesToRadian,
                             target_ke=target_ke / DegreesToRadian / joint_drive_gains_scaling,
@@ -788,7 +830,7 @@ def parse_usd(
                     # ).Set(0)
                     num_dofs += 1
 
-            builder.add_joint_d6(**joint_params, linear_axes=linear_axes, angular_axes=angular_axes)
+            joint_index = builder.add_joint_d6(**joint_params, linear_axes=linear_axes, angular_axes=angular_axes)
         elif key == UsdPhysics.ObjectType.DistanceJoint:
             if joint_desc.limit.enabled and joint_desc.minEnabled:
                 min_dist = joint_desc.limit.lower
@@ -798,12 +840,15 @@ def parse_usd(
                 max_dist = joint_desc.limit.upper
             else:
                 max_dist = -1.0
-            builder.add_joint_distance(**joint_params, min_distance=min_dist, max_distance=max_dist)
+            joint_index = builder.add_joint_distance(**joint_params, min_distance=min_dist, max_distance=max_dist)
         else:
             raise NotImplementedError(f"Unsupported joint type {key}")
 
+        if joint_index is None:
+            raise ValueError(f"Failed to add joint {joint_path}")
+
         # map the joint path to the index at insertion time
-        path_joint_map[str(joint_path)] = joint_index
+        path_joint_map[joint_path] = joint_index
 
         # Apply saved initial joint state after joint creation
         if key in (UsdPhysics.ObjectType.RevoluteJoint, UsdPhysics.ObjectType.PrismaticJoint):
@@ -862,6 +907,8 @@ def parse_usd(
                     if verbose:
                         print(f"Set D6 joint {joint_index} {axis_name} velocity to {vel} rad/s")
 
+        return joint_index
+
     # Looking for and parsing the attributes on PhysicsScene prims
     scene_attributes = {}
     physics_scene_prim = None
@@ -891,20 +938,17 @@ def parse_usd(
         joint_drive_gains_scaling = usd.get_float(
             physics_scene_prim, "newton:joint_drive_gains_scaling", joint_drive_gains_scaling
         )
-        # Resolve scene time step, gravity settings, and contact margin
-        physics_dt = R.get_value(
-            physics_scene_prim, prim_type=PrimType.SCENE, key="time_step", default=None, verbose=verbose
+
+        time_steps_per_second = R.get_value(
+            physics_scene_prim, prim_type=PrimType.SCENE, key="time_steps_per_second", default=1000, verbose=verbose
         )
+        physics_dt = (1.0 / time_steps_per_second) if time_steps_per_second > 0 else 0.001
+
         gravity_enabled = R.get_value(
-            physics_scene_prim, prim_type=PrimType.SCENE, key="enable_gravity", default=True, verbose=verbose
+            physics_scene_prim, prim_type=PrimType.SCENE, key="gravity_enabled", default=True, verbose=verbose
         )
         if not gravity_enabled:
             builder.gravity = 0.0
-        contact_margin = R.get_value(
-            physics_scene_prim, prim_type=PrimType.SCENE, key="rigid_contact_margin", default=None, verbose=verbose
-        )
-        if contact_margin is not None:
-            builder.rigid_contact_margin = contact_margin
         max_solver_iters = R.get_value(
             physics_scene_prim, prim_type=PrimType.SCENE, key="max_solver_iterations", default=None, verbose=verbose
         )
@@ -955,8 +999,6 @@ def parse_usd(
         scene_attributes.update(scene_custom_attrs)
 
     joint_descriptions = {}
-    # maps from joint prim path to joint index in builder
-    path_joint_map: dict[str, int] = {}
     # stores physics spec for every RigidBody in the selected range
     body_specs = {}
     # set of prim paths of rigid bodies that are ignored
@@ -994,10 +1036,25 @@ def parse_usd(
     for sdf_path, desc in data_for_key(ret_dict, UsdPhysics.ObjectType.RigidBodyMaterial):
         if warn_invalid_desc(sdf_path, desc):
             continue
+        prim = stage.GetPrimAtPath(sdf_path)
         material_specs[str(sdf_path)] = PhysicsMaterial(
             staticFriction=desc.staticFriction,
             dynamicFriction=desc.dynamicFriction,
             restitution=desc.restitution,
+            torsionalFriction=R.get_value(
+                prim,
+                prim_type=PrimType.MATERIAL,
+                key="torsional_friction",
+                default=builder.default_shape_cfg.torsional_friction,
+                verbose=verbose,
+            ),
+            rollingFriction=R.get_value(
+                prim,
+                prim_type=PrimType.MATERIAL,
+                key="rolling_friction",
+                default=builder.default_shape_cfg.rolling_friction,
+                verbose=verbose,
+            ),
             # TODO: if desc.density is 0, then we should look for mass somewhere
             density=desc.density if desc.density > 0.0 else default_shape_density,
         )
@@ -1029,23 +1086,24 @@ def parse_usd(
                     body_density[body_path] = density
             # <--- Marking for deprecation
 
+    # Collect joint descriptions regardless of whether articulations are authored.
+    for key, value in ret_dict.items():
+        if key in {
+            UsdPhysics.ObjectType.FixedJoint,
+            UsdPhysics.ObjectType.RevoluteJoint,
+            UsdPhysics.ObjectType.PrismaticJoint,
+            UsdPhysics.ObjectType.SphericalJoint,
+            UsdPhysics.ObjectType.D6Joint,
+            UsdPhysics.ObjectType.DistanceJoint,
+        }:
+            paths, joint_specs = value
+            for path, joint_spec in zip(paths, joint_specs, strict=False):
+                joint_descriptions[str(path)] = joint_spec
+
     # maps from articulation_id to bool indicating if self-collisions are enabled
     articulation_has_self_collision = {}
 
     if UsdPhysics.ObjectType.Articulation in ret_dict:
-        for key, value in ret_dict.items():
-            if key in {
-                UsdPhysics.ObjectType.FixedJoint,
-                UsdPhysics.ObjectType.RevoluteJoint,
-                UsdPhysics.ObjectType.PrismaticJoint,
-                UsdPhysics.ObjectType.SphericalJoint,
-                UsdPhysics.ObjectType.D6Joint,
-                UsdPhysics.ObjectType.DistanceJoint,
-            }:
-                paths, joint_specs = value
-                for path, joint_spec in zip(paths, joint_specs, strict=False):
-                    joint_descriptions[str(path)] = joint_spec
-
         paths, articulation_descs = ret_dict[UsdPhysics.ObjectType.Articulation]
 
         articulation_id = builder.articulation_count
@@ -1058,6 +1116,7 @@ def parse_usd(
             if any(re.match(p, articulation_path) for p in ignore_paths):
                 continue
             articulation_prim = stage.GetPrimAtPath(path)
+            articulation_xform = incoming_world_xform * usd.get_transform(articulation_prim, local=False)
             # Collect engine-specific attributes for the articulation root on first encounter
             if collect_schema_attrs:
                 R.collect_prim_attrs(articulation_prim)
@@ -1122,17 +1181,19 @@ def parse_usd(
                         body_data[current_body_id] = parse_body(
                             body_specs[key],
                             stage.GetPrimAtPath(p),
+                            incoming_xform=articulation_xform,
                             add_body_to_builder=False,
                         )
                     else:
                         # look up description and add body to builder
-                        body_id = parse_body(
+                        bid: int = parse_body(  # pyright: ignore[reportAssignmentType]
                             body_specs[key],
                             stage.GetPrimAtPath(p),
+                            incoming_xform=articulation_xform,
                             add_body_to_builder=True,
                         )
-                        if body_id >= 0:
-                            art_bodies.append(body_id)
+                        if bid >= 0:
+                            art_bodies.append(bid)
                     # remove body spec once we inserted it
                     del body_specs[key]
 
@@ -1145,8 +1206,10 @@ def parse_usd(
                 continue
 
             # determine the joint graph for this articulation
-            joint_names = []
+            joint_names: list[str] = []
             joint_edges: list[tuple[int, int]] = []
+            # keys of joints that are excluded from the articulation (loop joints)
+            joint_excluded: set[str] = set()
             for p in desc.articulatedJoints:
                 joint_key = str(p)
                 joint_desc = joint_descriptions[joint_key]
@@ -1159,42 +1222,53 @@ def parse_usd(
                     continue
                 if str(joint_desc.body1) in ignored_body_paths:
                     continue
-                joint_names.append(joint_key)
-                parent_id, child_id = resolve_joint_parent_child(joint_desc, body_ids, get_transforms=False)
-                joint_edges.append((parent_id, child_id))
+                parent_id, child_id = resolve_joint_parent_child(joint_desc, body_ids, get_transforms=False)  # pyright: ignore[reportAssignmentType]
+                if joint_desc.excludeFromArticulation:
+                    joint_excluded.add(joint_key)
+                else:
+                    joint_edges.append((parent_id, child_id))
+                    joint_names.append(joint_key)
 
-            articulation_xform = wp.mul(incoming_world_xform, usd.get_transform(articulation_prim))
+            articulation_joint_indices = []
 
             if len(joint_edges) == 0:
                 # We have an articulation without joints, i.e. only free rigid bodies
                 if bodies_follow_joint_ordering:
                     for i in body_ids.values():
-                        builder.add_articulation(body_data[i]["key"], custom_attributes=articulation_custom_attrs)
                         child_body_id = add_body(**body_data[i])
-                        # apply the articulation transform to the body
-                        builder.body_q[child_body_id] = articulation_xform
-                        builder.add_joint_free(child=child_body_id)
+                        joint_id = builder.add_joint_free(child=child_body_id)
                         # note the free joint's coordinates will be initialized by the body_q of the
                         # child body
+                        builder.add_articulation(
+                            [joint_id], key=body_data[i]["key"], custom_attributes=articulation_custom_attrs
+                        )
                 else:
                     for i, child_body_id in enumerate(art_bodies):
-                        builder.add_articulation(body_keys[i], custom_attributes=articulation_custom_attrs)
-                        # apply the articulation transform to the body
-                        builder.body_q[child_body_id] = articulation_xform
-                        builder.add_joint_free(child=child_body_id)
+                        joint_id = builder.add_joint_free(child=child_body_id)
                         # note the free joint's coordinates will be initialized by the body_q of the
                         # child body
+                        builder.add_articulation(
+                            [joint_id], key=body_keys[i], custom_attributes=articulation_custom_attrs
+                        )
                 sorted_joints = []
             else:
                 # we have an articulation with joints, we need to sort them topologically
-                builder.add_articulation(articulation_path, custom_attributes=articulation_custom_attrs)
                 if joint_ordering is not None:
                     if verbose:
                         print(f"Sorting joints using {joint_ordering} ordering...")
-                    sorted_joints = topological_sort(joint_edges, use_dfs=joint_ordering == "dfs")
+                    sorted_joints, reversed_joint_list = topological_sort_undirected(
+                        joint_edges, use_dfs=joint_ordering == "dfs", ensure_single_root=True
+                    )
+                    if reversed_joint_list:
+                        reversed_joint_paths = [joint_names[joint_id] for joint_id in reversed_joint_list]
+                        reversed_joint_names = ", ".join(reversed_joint_paths)
+                        raise ValueError(
+                            f"Reversed joints are not supported: {reversed_joint_names}. Ensure that the joint parent body is defined as physics:body0 and the child is defined as physics:body1 in the joint prim."
+                        )
                     if verbose:
                         print("Joint ordering:", sorted_joints)
                 else:
+                    # we keep the original order of the joints
                     sorted_joints = np.arange(len(joint_names))
 
             if len(sorted_joints) > 0:
@@ -1218,7 +1292,7 @@ def parse_usd(
                 if first_joint_parent != -1:
                     # the mechanism is floating since there is no joint connecting it to the world
                     # we explicitly add a free joint connecting the first body in the articulation to the world
-                    # to make sure Featherstone and MuJoCo can simulate it
+                    # to make sure generalized-coordinate solvers can simulate it
                     if bodies_follow_joint_ordering:
                         child_body = body_data[first_joint_parent]
                         child_body_id = path_body_map[child_body["key"]]
@@ -1227,7 +1301,8 @@ def parse_usd(
                     # apply the articulation transform to the body
                     #! investigate why assigning body_q (joint_q) by art_xform * body_q is breaking the tests
                     # builder.body_q[child_body_id] = articulation_xform * builder.body_q[child_body_id]
-                    builder.add_joint_free(child=child_body_id)
+                    free_joint_id = builder.add_joint_free(child=child_body_id)
+                    articulation_joint_indices.append(free_joint_id)
                     builder.joint_q[-7:] = articulation_xform
 
                 # insert the remaining joints in topological order
@@ -1235,16 +1310,31 @@ def parse_usd(
                     if joint_id == 0 and first_joint_parent == -1:
                         # the articulation root joint receives the articulation transform as parent transform
                         # except if we already inserted a floating-base joint
-                        parse_joint(
+                        joint = parse_joint(
                             joint_descriptions[joint_names[i]],
-                            joint_path=joint_names[i],
                             incoming_xform=articulation_xform,
                         )
                     else:
-                        parse_joint(
+                        joint = parse_joint(
                             joint_descriptions[joint_names[i]],
-                            joint_path=joint_names[i],
                         )
+                    if joint is not None:
+                        articulation_joint_indices.append(joint)
+
+                # insert loop joints
+                for joint_key in joint_excluded:
+                    joint = parse_joint(
+                        joint_descriptions[joint_key],
+                        incoming_xform=articulation_xform,
+                    )
+
+            # Create the articulation from all collected joints
+            if articulation_joint_indices:
+                builder.add_articulation(
+                    articulation_joint_indices,
+                    key=articulation_path,
+                    custom_attributes=articulation_custom_attrs,
+                )
 
             articulation_bodies[articulation_id] = art_bodies
             # determine if self-collisions are enabled
@@ -1254,19 +1344,43 @@ def parse_usd(
                 default=enable_self_collisions,
             )
             articulation_id += 1
+    no_articulations = UsdPhysics.ObjectType.Articulation not in ret_dict
+    has_joints = any(
+        (
+            not (only_load_enabled_joints and not joint_desc.jointEnabled)
+            and not any(re.match(p, joint_key) for p in ignore_paths)
+            and str(joint_desc.body0) not in ignored_body_paths
+            and str(joint_desc.body1) not in ignored_body_paths
+        )
+        for joint_key, joint_desc in joint_descriptions.items()
+    )
 
     # insert remaining bodies that were not part of any articulation so far
     for path, rigid_body_desc in body_specs.items():
         key = str(path)
-        body_id = parse_body(
+        body_id: int = parse_body(  # pyright: ignore[reportAssignmentType]
             rigid_body_desc,
             stage.GetPrimAtPath(path),
             incoming_xform=incoming_world_xform,
             add_body_to_builder=True,
         )
-        # add articulation and free joint for this body
-        builder.add_articulation(key)
-        builder.add_joint_free(child=body_id)
+        if not (no_articulations and has_joints):
+            # add articulation and free joint for this body
+            joint_id = builder.add_joint_free(child=body_id)
+            builder.add_articulation([joint_id], key=key)
+
+    if no_articulations and has_joints:
+        # parse external joints that are not part of any articulation
+        for joint_key, joint_desc in joint_descriptions.items():
+            if any(re.match(p, joint_key) for p in ignore_paths):
+                continue
+            if str(joint_desc.body0) in ignored_body_paths or str(joint_desc.body1) in ignored_body_paths:
+                continue
+            try:
+                parse_joint(joint_desc, incoming_xform=incoming_world_xform)
+            except ValueError as exc:
+                if verbose:
+                    print(f"Skipping joint {joint_key}: {exc}")
 
     # parse shapes attached to the rigid bodies
     path_collision_filters = set()
@@ -1299,9 +1413,9 @@ def parse_usd(
                 body_path = str(shape_spec.rigidBody)
                 # print("shape ", prim, "body =" , body_path)
                 body_id = path_body_map.get(body_path, -1)
-                # scale = np.array(shape_spec.localScale)
-                scale = usd.get_scale(prim)
-                collision_group = 1  # See test_world_and_group_pair for full filtering logic
+                scale = wp.vec3(shape_spec.localScale)
+                collision_group = builder.default_shape_cfg.collision_group
+
                 if len(shape_spec.collisionGroups) > 0:
                     cgroup_name = str(shape_spec.collisionGroups[0])
                     if cgroup_name not in collision_group_ids:
@@ -1315,7 +1429,7 @@ def parse_usd(
                     material = material_specs[str(shape_spec.materials[0])]
                     if verbose:
                         print(
-                            f"\tMaterial of '{path}':\tfriction: {material.dynamicFriction},\trestitution: {material.restitution},\tdensity: {material.density}"
+                            f"\tMaterial of '{path}':\tfriction: {material.dynamicFriction},\ttorsional friction: {material.torsionalFriction},\trolling friction: {material.rollingFriction},\trestitution: {material.restitution},\tdensity: {material.density}"
                         )
                 elif verbose:
                     print(f"No material found for shape at '{path}'.")
@@ -1327,6 +1441,12 @@ def parse_usd(
                     shape_xform = local_xform
                 # Extract custom attributes for this shape
                 shape_custom_attrs = usd.get_custom_attribute_values(prim, builder_custom_attr_shape)
+                if collect_schema_attrs:
+                    R.collect_prim_attrs(prim)
+
+                contact_margin = R.get_value(prim, prim_type=PrimType.SHAPE, key="contact_margin", verbose=verbose)
+                if contact_margin == float("-inf"):
+                    contact_margin = builder.default_shape_cfg.contact_margin
 
                 shape_params = {
                     "body": body_id,
@@ -1347,8 +1467,11 @@ def parse_usd(
                         thickness=usd.get_float_with_fallback(
                             prim_and_scene, "newton:contact_thickness", builder.default_shape_cfg.thickness
                         ),
+                        contact_margin=contact_margin,
                         mu=material.dynamicFriction,
                         restitution=material.restitution,
+                        torsional_friction=material.torsionalFriction,
+                        rolling_friction=material.rollingFriction,
                         density=body_density.get(body_path, default_shape_density),
                         collision_group=collision_group,
                         is_visible=not hide_collision_shapes,
@@ -1405,15 +1528,14 @@ def parse_usd(
                     )
                 elif key == UsdPhysics.ObjectType.MeshShape:
                     # Resolve mesh hull vertex limit from schema with fallback to parameter
-                    resolved_maxhullvert = R.get_value(
+                    mesh = usd.get_mesh(prim)
+                    mesh.maxhullvert = R.get_value(
                         prim,
                         prim_type=PrimType.SHAPE,
-                        key="mesh_hull_vertex_limit",
+                        key="max_hull_vertices",
                         default=mesh_maxhullvert,
                         verbose=verbose,
                     )
-                    mesh = usd.get_mesh(prim)
-                    mesh.maxhullvert = resolved_maxhullvert
                     shape_id = builder.add_shape_mesh(
                         scale=scale,
                         mesh=mesh,
@@ -1502,7 +1624,7 @@ def parse_usd(
                 builder.body_inv_mass[body_id] = 1.0 / mass
             com = usd.get_vector(prim, "physics:centerOfMass")
             if com is not None:
-                builder.body_com[body_id] = com
+                builder.body_com[body_id] = wp.vec3(*com)
             i_diag = usd.get_vector(prim, "physics:diagonalInertia", np.zeros(3, dtype=np.float32))
             i_rot = usd.get_quat(prim, "physics:principalAxes", wp.quat_identity())
             if np.linalg.norm(i_diag) > 0.0:
@@ -1512,7 +1634,7 @@ def parse_usd(
                 if inertia.any():
                     builder.body_inv_inertia[body_id] = wp.inverse(wp.mat33(*inertia))
                 else:
-                    builder.body_inv_inertia[body_id] = wp.mat33(*np.zeros((3, 3), dtype=np.float32))
+                    builder.body_inv_inertia[body_id] = wp.mat33(0.0)
 
             # Assign nonzero inertia if mass is nonzero to make sure the body can be simulated
             I_m = np.array(builder.body_inertia[body_id])
@@ -1533,7 +1655,7 @@ def parse_usd(
                     if np.linalg.norm(com) > 1e-6:
                         # I = I_cm + m * d² where d is distance from COM to body origin
                         d_squared = np.sum(com**2)
-                        I_default += mass * d_squared * np.eye(3)
+                        I_default += wp.mat33(mass * d_squared * np.eye(3, dtype=np.float32))
 
                     builder.body_inertia[body_id] = I_default
                     builder.body_inv_inertia[body_id] = wp.inverse(I_default)
@@ -1549,8 +1671,9 @@ def parse_usd(
                     )
 
     # add free joints to floating bodies that's just been added by import_usd
-    new_bodies = path_body_map.values()
-    builder.add_free_joints_to_floating_bodies(new_bodies)
+    if not (no_articulations and has_joints):
+        new_bodies = path_body_map.values()
+        builder.add_free_joints_to_floating_bodies(new_bodies)
 
     # collapsing fixed joints to reduce the number of simulated bodies connected by fixed joints.
     collapse_results = None
@@ -1588,6 +1711,7 @@ def parse_usd(
             # instantiate worlds
             path_shape_map_updates = {}
             path_body_map_updates = {}
+            path_joint_map_updates = {}
             path_shape_scale_updates = {}
             articulation_roots_updates = []
             articulation_bodies_updates = {}
@@ -1598,6 +1722,7 @@ def parse_usd(
             for world_path, world_xform in zip(cloned_world_paths, cloned_world_xforms, strict=False):
                 shape_count = multi_world_builder.shape_count
                 body_count = multi_world_builder.body_count
+                joint_count = multi_world_builder.joint_count
                 original_body_count = multi_world_builder.body_count
                 art_count = multi_world_builder.articulation_count
                 # print("articulation_bodies = ", articulation_bodies)
@@ -1615,6 +1740,9 @@ def parse_usd(
                         parent_path = merged_body_data[path]["parent_body"]
                         new_parent_path = parent_path.replace(cloned_world, world_path)
                         merged_body_data[new_path]["parent_body"] = new_parent_path
+                for path, joint_id in path_joint_map.items():
+                    new_path = path.replace(cloned_world, world_path)
+                    path_joint_map_updates[new_path] = joint_id + joint_count
 
                 for path, scale in path_shape_scale.items():
                     new_path = path.replace(cloned_world, world_path)
@@ -1629,10 +1757,11 @@ def parse_usd(
                 builder.shape_key = [key.replace(cloned_world, world_path) for key in shape_key]
                 builder.joint_key = [key.replace(cloned_world, world_path) for key in joint_key]
                 builder.body_key = [key.replace(cloned_world, world_path) for key in body_key]
-                multi_world_builder.add_builder(builder, xform=world_xform)
+                multi_world_builder.add_world(builder, xform=world_xform)
 
             path_shape_map = path_shape_map_updates
             path_body_map = path_body_map_updates
+            path_joint_map = path_joint_map_updates
             path_shape_scale = path_shape_scale_updates
             articulation_roots = articulation_roots_updates
             articulation_bodies = articulation_bodies_updates
@@ -1643,8 +1772,9 @@ def parse_usd(
         "fps": stage.GetFramesPerSecond(),
         "duration": stage.GetEndTimeCode() - stage.GetStartTimeCode(),
         "up_axis": stage_up_axis,
-        "path_shape_map": path_shape_map,
         "path_body_map": path_body_map,
+        "path_joint_map": path_joint_map,
+        "path_shape_map": path_shape_map,
         "path_shape_scale": path_shape_scale,
         "mass_unit": mass_unit,
         "linear_unit": linear_unit,
@@ -1742,3 +1872,20 @@ def resolve_usd_from_url(url: str, target_folder_name: str | None = None, export
         except Exception:
             print(f"Failed to download {refname}.")
     return target_filename
+
+
+def _raise_on_stage_errors(usd_stage, stage_source: str):
+    get_errors = getattr(usd_stage, "GetCompositionErrors", None)
+    if get_errors is None:
+        return
+    errors = get_errors()
+    if not errors:
+        return
+    messages = []
+    for err in errors:
+        try:
+            messages.append(err.GetMessage())
+        except Exception:
+            messages.append(str(err))
+    formatted = "\n".join(f"- {message}" for message in messages)
+    raise RuntimeError(f"USD stage has composition errors while loading {stage_source}:\n{formatted}")

@@ -174,22 +174,29 @@ def run(example, args):
     if hasattr(example, "gui") and hasattr(example.viewer, "register_ui_callback"):
         example.viewer.register_ui_callback(lambda ui: example.gui(ui), position="side")
 
+    perform_test = args is not None and args.test
+    test_post_step = perform_test and hasattr(example, "test_post_step")
+    test_final = perform_test and hasattr(example, "test_final")
+
     while example.viewer.is_running():
         if not example.viewer.is_paused():
             with wp.ScopedTimer("step", active=False):
                 example.step()
+        if test_post_step:
+            example.test_post_step()
 
         with wp.ScopedTimer("render", active=False):
             example.render()
 
-    if args is not None and args.test:
-        if not hasattr(example, "test"):
-            raise NotImplementedError("Example does not have a test method")
-        example.test()
+    if perform_test:
+        if test_final:
+            example.test_final()
+        elif not (test_post_step or test_final):
+            raise NotImplementedError("Example does not have a test_final or test_post_step method")
 
     example.viewer.close()
 
-    if args is not None and args.test:
+    if perform_test:
         # generic tests for finiteness of Newton objects
         if hasattr(example, "state_0"):
             nan_members = find_nan_members(example.state_0)
@@ -285,7 +292,7 @@ def create_parser():
         "--viewer",
         type=str,
         default="gl",
-        choices=["gl", "usd", "rerun", "null"],
+        choices=["gl", "usd", "rerun", "null", "viser"],
         help="Viewer to use (gl, usd, rerun, or null).",
     )
     parser.add_argument(
@@ -329,6 +336,12 @@ def create_parser():
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Use MuJoCo's native contact solver instead of Newton contacts (default: use Newton contacts).",
+    )
+    parser.add_argument(
+        "--max-worlds",
+        type=int,
+        default=None,
+        help="Maximum number of worlds to render (for performance with many environments).",
     )
 
     return parser
@@ -374,6 +387,8 @@ def init(parser=None):
         viewer = newton.viewer.ViewerRerun(address=args.rerun_address)
     elif args.viewer == "null":
         viewer = newton.viewer.ViewerNull(num_frames=args.num_frames)
+    elif args.viewer == "viser":
+        viewer = newton.viewer.ViewerViser()
     else:
         raise ValueError(f"Invalid viewer: {args.viewer}")
 
@@ -385,7 +400,6 @@ def create_collision_pipeline(
     args=None,
     collision_pipeline_type=None,
     broad_phase_mode=None,
-    rigid_contact_max_per_pair=None,
 ):
     """Create a collision pipeline based on command-line arguments or explicit parameters.
 
@@ -397,7 +411,6 @@ def create_collision_pipeline(
         args: Parsed arguments from create_parser() (optional if explicit parameters provided)
         collision_pipeline_type: Explicit pipeline type ("unified" or "standard"), overrides args
         broad_phase_mode: Explicit broad phase mode ("nxn", "sap", "explicit"), overrides args
-        rigid_contact_max_per_pair: Maximum number of contact points per shape pair (default: 10)
 
     Returns:
         CollisionPipelineUnified instance if unified pipeline is selected, None for standard pipeline
@@ -417,13 +430,6 @@ def create_collision_pipeline(
             model,
             collision_pipeline_type="unified",
             broad_phase_mode="nxn"
-        )
-
-        # Override contact parameters for complex meshes
-        pipeline = newton.examples.create_collision_pipeline(
-            model,
-            args,
-            rigid_contact_max_per_pair=100
         )
     """
     import newton  # noqa: PLC0415
@@ -454,14 +460,9 @@ def create_collision_pipeline(
     }
     broad_phase_enum = broad_phase_map.get(broad_phase_mode.lower(), newton.BroadPhaseMode.NXN)
 
-    # Use provided values or defaults
-    if rigid_contact_max_per_pair is None:
-        rigid_contact_max_per_pair = 10
-
     # Create and return CollisionPipelineUnified
     return newton.CollisionPipelineUnified.from_model(
         model,
-        rigid_contact_max_per_pair=rigid_contact_max_per_pair,
         broad_phase_mode=broad_phase_enum,
     )
 
@@ -473,7 +474,7 @@ def main():
 
     # Map short names to full module paths
     example_map = {}
-    modules = ["basic", "cloth", "diffsim", "ik", "mpm", "robot", "selection", "sensors"]
+    modules = ["basic", "cable", "cloth", "contacts", "diffsim", "ik", "mpm", "robot", "selection", "sensors"]
     for module in sorted(modules):
         for example in sorted(os.listdir(os.path.join(get_source_directory(), module))):
             if example.endswith(".py"):

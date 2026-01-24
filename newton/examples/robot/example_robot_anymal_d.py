@@ -73,7 +73,7 @@ class Example:
 
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         for _ in range(self.num_worlds):
-            builder.add_builder(articulation_builder)
+            builder.add_world(articulation_builder)
 
         builder.default_shape_cfg.ke = 1.0e3
         builder.default_shape_cfg.kd = 1.0e2
@@ -86,7 +86,7 @@ class Example:
             impratio=100,
             iterations=100,
             ls_iterations=50,
-            nconmax=20,
+            nconmax=45,
             njmax=100,
             use_mujoco_contacts=args.use_mujoco_contacts if args else False,
         )
@@ -141,7 +141,7 @@ class Example:
         self.viewer.log_contacts(self.contacts, self.state_0)
         self.viewer.end_frame()
 
-    def test(self):
+    def test_final(self):
         newton.examples.test_body_state(
             self.model,
             self.state_0,

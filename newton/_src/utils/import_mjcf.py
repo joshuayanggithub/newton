@@ -26,7 +26,7 @@ import warp as wp
 
 from ..core import quat_between_axes, quat_from_euler
 from ..core.types import Axis, AxisType, Sequence, Transform
-from ..geometry import MESH_MAXHULLVERT, Mesh
+from ..geometry import MESH_MAXHULLVERT, Mesh, ShapeFlags
 from ..sim import JointType, ModelBuilder
 from ..sim.model import ModelAttributeFrequency
 from ..usd.schemas import solref_to_stiffness_damping
@@ -36,6 +36,7 @@ from .import_utils import parse_custom_attributes, sanitize_xml_content
 def parse_mjcf(
     builder: ModelBuilder,
     source: str,
+    *,
     xform: Transform | None = None,
     floating: bool | None = None,
     base_joint: dict | str | None = None,
@@ -60,10 +61,12 @@ def parse_mjcf(
     collapse_fixed_joints: bool = False,
     verbose: bool = False,
     skip_equality_constraints: bool = False,
+    convert_3d_hinge_to_ball_joints: bool = False,
     mesh_maxhullvert: int = MESH_MAXHULLVERT,
 ):
     """
     Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
+    MuJoCo-specific custom attributes are registered on the builder automatically.
 
     Args:
         builder (ModelBuilder): The :class:`ModelBuilder` to add the bodies and joints to.
@@ -92,6 +95,7 @@ def parse_mjcf(
         collapse_fixed_joints (bool): If True, fixed joints are removed and the respective bodies are merged.
         verbose (bool): If True, print additional information about parsing the MJCF.
         skip_equality_constraints (bool): Whether <equality> tags should be parsed. If True, equality constraints are ignored.
+        convert_3d_hinge_to_ball_joints (bool): If True, series of three hinge joints are converted to a single ball joint. Default is False.
         mesh_maxhullvert (int): Maximum vertices for convex hull approximation of meshes.
     """
     if xform is None:
@@ -114,9 +118,10 @@ def parse_mjcf(
     # load joint defaults
     default_joint_limit_lower = builder.default_joint_cfg.limit_lower
     default_joint_limit_upper = builder.default_joint_cfg.limit_upper
-    default_joint_stiffness = builder.default_joint_cfg.target_ke
-    default_joint_damping = builder.default_joint_cfg.target_kd
+    default_joint_target_ke = builder.default_joint_cfg.target_ke
+    default_joint_target_kd = builder.default_joint_cfg.target_kd
     default_joint_armature = builder.default_joint_cfg.armature
+    default_joint_effort_limit = builder.default_joint_cfg.effort_limit
 
     # load shape defaults
     default_shape_density = builder.default_shape_cfg.density
@@ -133,6 +138,9 @@ def parse_mjcf(
     )
     builder_custom_attr_dof: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
         [ModelAttributeFrequency.JOINT_DOF]
+    )
+    builder_custom_attr_eq: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
+        [ModelAttributeFrequency.EQUALITY_CONSTRAINT]
     )
 
     compiler = root.find("compiler")
@@ -201,6 +209,15 @@ def parse_mjcf(
                 attrib[key] = value
         return attrib
 
+    def resolve_defaults(class_name):
+        if class_name in class_children:
+            for child_name in class_children[class_name]:
+                if class_name in class_defaults and child_name in class_defaults:
+                    class_defaults[child_name] = merge_attrib(class_defaults[class_name], class_defaults[child_name])
+                resolve_defaults(child_name)
+
+    resolve_defaults("__all__")
+
     axis_xform = wp.transform(wp.vec3(0.0), quat_between_axes(up_axis, builder.up_axis))
     xform = xform * axis_xform
 
@@ -218,9 +235,9 @@ def parse_mjcf(
 
         length = len(out)
         if length == 1:
-            return wp.vec(len(default), wp.float32)(out[0], out[0], out[0])
+            return wp.types.vector(len(default), wp.float32)(out[0], out[0], out[0])
 
-        return wp.vec(length, wp.float32)(out)
+        return wp.types.vector(length, wp.float32)(out)
 
     def parse_orientation(attrib) -> wp.quat:
         if "quat" in attrib:
@@ -291,10 +308,8 @@ def parse_mjcf(
             geom_pos = parse_vec(geom_attrib, "pos", (0.0, 0.0, 0.0)) * scale
             geom_rot = parse_orientation(geom_attrib)
             tf = wp.transform(geom_pos, geom_rot)
-            if link == -1 and incoming_xform is not None:
+            if incoming_xform is not None:
                 tf = incoming_xform * tf
-                geom_pos = tf.p
-                geom_rot = tf.q
 
             geom_density = parse_float(geom_attrib, "density", density)
 
@@ -304,6 +319,20 @@ def parse_mjcf(
             shape_cfg.has_particle_collision = not just_visual
             shape_cfg.density = geom_density
 
+            # Parse MJCF friction: "slide [torsion [roll]]"
+            # Can't use parse_vec - it would replicate single values to all dimensions
+            if "friction" in geom_attrib:
+                friction_values = np.fromstring(geom_attrib["friction"], sep=" ", dtype=np.float32)
+
+                if len(friction_values) >= 1:
+                    shape_cfg.mu = float(friction_values[0])
+
+                if len(friction_values) >= 2:
+                    shape_cfg.torsional_friction = float(friction_values[1])
+
+                if len(friction_values) >= 3:
+                    shape_cfg.rolling_friction = float(friction_values[2])
+
             custom_attributes = parse_custom_attributes(geom_attrib, builder_custom_attr_shape, parsing_mode="mjcf")
             shape_kwargs = {
                 "key": geom_name,
@@ -311,9 +340,6 @@ def parse_mjcf(
                 "cfg": shape_cfg,
                 "custom_attributes": custom_attributes,
             }
-
-            if incoming_xform is not None:
-                tf = incoming_xform * tf
 
             if geom_type == "sphere":
                 s = builder.add_shape_sphere(
@@ -395,6 +421,11 @@ def parse_mjcf(
                     start = wp.vec3(geom_fromto[0:3]) * scale
                     end = wp.vec3(geom_fromto[3:6]) * scale
 
+                    # Apply incoming_xform to fromto coordinates
+                    if incoming_xform is not None:
+                        start = wp.transform_point(incoming_xform, start)
+                        end = wp.transform_point(incoming_xform, end)
+
                     # compute rotation to align the Warp capsule (along x-axis), with mjcf fromto direction
                     axis = wp.normalize(end - start)
                     angle = math.acos(wp.dot(axis, wp.vec3(0.0, 1.0, 0.0)))
@@ -434,8 +465,9 @@ def parse_mjcf(
                     shapes.append(s)
 
             elif geom_type == "plane":
-                normal = wp.quat_rotate(geom_rot, wp.vec3(0.0, 0.0, 1.0))
-                p = wp.dot(geom_pos, normal)
+                # Use tf (which has incoming_xform applied) for plane normal/distance
+                normal = wp.quat_rotate(tf.q, wp.vec3(0.0, 0.0, 1.0))
+                p = wp.dot(tf.p, normal)
                 s = builder.add_shape_plane(
                     plane=(*normal, p),
                     width=geom_size[0],
@@ -530,13 +562,214 @@ def parse_mjcf(
 
         return site_shapes
 
+    def get_frame_xform(frame_element, incoming_xform: wp.transform) -> wp.transform:
+        """Compute composed transform for a frame element."""
+        frame_pos = parse_vec(frame_element.attrib, "pos", (0.0, 0.0, 0.0)) * scale
+        frame_rot = parse_orientation(frame_element.attrib)
+        return incoming_xform * wp.transform(frame_pos, frame_rot)
+
+    def _process_body_geoms(
+        geoms,
+        defaults: dict,
+        body_name: str,
+        link: int,
+        incoming_xform: wp.transform | None = None,
+    ) -> list:
+        """Process geoms for a body, partitioning into visuals and colliders.
+
+        This helper applies the same filtering/partitioning logic for geoms whether
+        they appear directly in a <body> or inside a <frame> within a body.
+
+        Args:
+            geoms: Iterable of geom XML elements to process.
+            defaults: The current defaults dictionary.
+            body_name: Name of the parent body (for naming).
+            link: The body index.
+            incoming_xform: Optional transform to apply to geoms.
+
+        Returns:
+            List of visual shape indices (if parse_visuals is True).
+        """
+        visuals = []
+        colliders = []
+
+        for geo_count, geom in enumerate(geoms):
+            geom_defaults = defaults
+            geom_class = None
+            if "class" in geom.attrib:
+                geom_class = geom.attrib["class"]
+                ignore_geom = False
+                for pattern in ignore_classes:
+                    if re.match(pattern, geom_class):
+                        ignore_geom = True
+                        break
+                if ignore_geom:
+                    continue
+                if geom_class in class_defaults:
+                    geom_defaults = merge_attrib(defaults, class_defaults[geom_class])
+            if "geom" in geom_defaults:
+                geom_attrib = merge_attrib(geom_defaults["geom"], geom.attrib)
+            else:
+                geom_attrib = geom.attrib
+
+            geom_name = geom_attrib.get("name", f"{body_name}_geom_{geo_count}")
+
+            contype = geom_attrib.get("contype", 1)
+            conaffinity = geom_attrib.get("conaffinity", 1)
+            collides_with_anything = not (int(contype) == 0 and int(conaffinity) == 0)
+
+            if geom_class is not None:
+                neither_visual_nor_collider = True
+                for pattern in visual_classes:
+                    if re.match(pattern, geom_class):
+                        visuals.append(geom)
+                        neither_visual_nor_collider = False
+                        break
+                for pattern in collider_classes:
+                    if re.match(pattern, geom_class):
+                        colliders.append(geom)
+                        neither_visual_nor_collider = False
+                        break
+                if neither_visual_nor_collider:
+                    if no_class_as_colliders and collides_with_anything:
+                        colliders.append(geom)
+                    else:
+                        visuals.append(geom)
+            else:
+                no_class_class = "collision" if no_class_as_colliders else "visual"
+                if verbose:
+                    print(f"MJCF parsing shape {geom_name} issue: no class defined for geom, assuming {no_class_class}")
+                if no_class_as_colliders and collides_with_anything:
+                    colliders.append(geom)
+                else:
+                    visuals.append(geom)
+
+        visual_shape_indices = []
+
+        if parse_visuals_as_colliders:
+            colliders = visuals
+        elif parse_visuals:
+            s = parse_shapes(
+                defaults,
+                body_name,
+                link,
+                geoms=visuals,
+                density=0.0,
+                just_visual=True,
+                visible=not hide_visuals,
+                incoming_xform=incoming_xform,
+            )
+            visual_shape_indices.extend(s)
+
+        show_colliders = force_show_colliders
+        if parse_visuals_as_colliders:
+            show_colliders = True
+        elif len(visuals) == 0 or not parse_visuals:
+            # we need to show the collision shapes since there are no visual shapes (or we're not loading them)
+            show_colliders = True
+
+        parse_shapes(
+            defaults,
+            body_name,
+            link,
+            geoms=colliders,
+            density=default_shape_density,
+            visible=show_colliders,
+            incoming_xform=incoming_xform,
+        )
+
+        return visual_shape_indices
+
+    def process_frames(
+        frames,
+        parent_body: int,
+        defaults: dict,
+        childclass: str | None,
+        world_xform: wp.transform,
+        body_relative_xform: wp.transform | None = None,
+    ):
+        """Process frame elements, composing transforms with children.
+
+        Frames are pure coordinate transformations that can wrap bodies, geoms, sites, and nested frames.
+
+        Args:
+            frames: Iterable of frame XML elements to process.
+            parent_body: The parent body index (-1 for world).
+            defaults: The current defaults dictionary.
+            childclass: The current childclass for body inheritance.
+            world_xform: World transform for positioning child bodies.
+            body_relative_xform: Body-relative transform for geoms/sites. If None, uses world_xform
+                (appropriate for static geoms at worldbody level).
+        """
+        # Stack entries: (frame, world_xform, body_relative_xform, frame_defaults, frame_childclass)
+        # For worldbody frames, body_relative equals world (static geoms use world coords)
+        if body_relative_xform is None:
+            frame_stack = [(f, world_xform, world_xform, defaults, childclass) for f in frames]
+        else:
+            frame_stack = [(f, world_xform, body_relative_xform, defaults, childclass) for f in frames]
+
+        while frame_stack:
+            frame, frame_world, frame_body_rel, frame_defaults, frame_childclass = frame_stack.pop()
+            frame_local = get_frame_xform(frame, wp.transform_identity())
+            composed_world = frame_world * frame_local
+            composed_body_rel = frame_body_rel * frame_local
+
+            # Resolve childclass for this frame's children
+            _childclass = frame.get("childclass") or frame_childclass
+
+            # Compute merged defaults for this frame's children
+            if _childclass is None:
+                _defaults = frame_defaults
+            else:
+                _defaults = merge_attrib(frame_defaults, class_defaults.get(_childclass, {}))
+
+            # Process child bodies (need world transform)
+            for child_body in frame.findall("body"):
+                parse_body(child_body, parent_body, _defaults, childclass=_childclass, incoming_xform=composed_world)
+
+            # Process child geoms (need body-relative transform)
+            # Use the same visual/collider partitioning logic as parse_body
+            child_geoms = frame.findall("geom")
+            if child_geoms:
+                body_name = "world" if parent_body == -1 else builder.body_key[parent_body]
+                frame_visual_shapes = _process_body_geoms(
+                    child_geoms,
+                    _defaults,
+                    body_name,
+                    parent_body,
+                    incoming_xform=composed_body_rel,
+                )
+                visual_shapes.extend(frame_visual_shapes)
+
+            # Process child sites (need body-relative transform)
+            if parse_sites:
+                child_sites = frame.findall("site")
+                if child_sites:
+                    body_name = "world" if parent_body == -1 else builder.body_key[parent_body]
+                    _parse_sites_impl(_defaults, body_name, parent_body, child_sites, incoming_xform=composed_body_rel)
+
+            # Add nested frames to stack with current defaults and childclass (in reverse to maintain order)
+            frame_stack.extend(
+                (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
+            )
+
     def parse_body(
         body,
         parent,
         incoming_defaults: dict,
         childclass: str | None = None,
-        parent_world_xform: Transform | None = None,
+        incoming_xform: Transform | None = None,
     ):
+        """Parse a body element from MJCF.
+
+        Args:
+            body: The XML body element.
+            parent: Parent body index (-1 for world).
+            incoming_defaults: Default attributes dictionary.
+            childclass: Child class name for inheritance.
+            incoming_xform: Accumulated transform from parent (may include frame offsets).
+                If None, uses the import root xform.
+        """
         body_class = body.get("class") or body.get("childclass")
         if body_class is None:
             body_class = childclass
@@ -558,12 +791,20 @@ def parse_mjcf(
         # Create local transform from parsed position and orientation
         local_xform = wp.transform(body_pos * scale, body_ori)
 
-        # Compose with either the passed parent world transform or the import root xform
-        world_xform = (parent_world_xform or xform) * local_xform
+        # Compose with incoming transform (or import root xform if none)
+        world_xform = (incoming_xform or xform) * local_xform
 
-        # For joint positioning, we need the relative position/orientation scaled
-        body_pos_for_joints = body_pos * scale
-        body_ori_for_joints = body_ori
+        # For joint positioning, compute body position relative to the actual parent body
+        if parent >= 0:
+            # Look up parent body's world transform and compute relative position
+            parent_body_xform = builder.body_q[parent]
+            relative_xform = wp.transform_inverse(parent_body_xform) * world_xform
+            body_pos_for_joints = relative_xform.p
+            body_ori_for_joints = relative_xform.q
+        else:
+            # World parent: use the composed world_xform (includes frame/import root transforms)
+            body_pos_for_joints = world_xform.p
+            body_ori_for_joints = world_xform.q
 
         joint_armature = []
         joint_name = []
@@ -626,15 +867,29 @@ def parse_mjcf(
                 if limit_kd is None:
                     limit_kd = 100.0  # From MuJoCo's default solref (0.02, 1.0)
 
+                effort_limit = default_joint_effort_limit
+                if "actuatorfrcrange" in joint_attrib:
+                    actuatorfrcrange = parse_vec(joint_attrib, "actuatorfrcrange", None)
+                    if actuatorfrcrange is not None and len(actuatorfrcrange) == 2:
+                        actuatorfrclimited = joint_attrib.get("actuatorfrclimited", "auto").lower()
+                        if actuatorfrclimited in ("true", "auto"):
+                            effort_limit = max(abs(actuatorfrcrange[0]), abs(actuatorfrcrange[1]))
+                        elif verbose:
+                            print(
+                                f"Warning: Joint '{joint_attrib.get('name', 'unnamed')}' has actuatorfrcrange "
+                                f"but actuatorfrclimited='{actuatorfrclimited}'. Force clamping will be disabled."
+                            )
+
                 ax = ModelBuilder.JointDofConfig(
                     axis=axis_vec,
                     limit_lower=limit_lower,
                     limit_upper=limit_upper,
                     limit_ke=limit_ke,
                     limit_kd=limit_kd,
-                    target_ke=parse_float(joint_attrib, "stiffness", default_joint_stiffness),
-                    target_kd=parse_float(joint_attrib, "damping", default_joint_damping),
+                    target_ke=default_joint_target_ke,
+                    target_kd=default_joint_target_kd,
                     armature=joint_armature[-1],
+                    effort_limit=effort_limit,
                 )
                 if is_angular:
                     angular_axes.append(ax)
@@ -652,7 +907,7 @@ def parse_mjcf(
                 current_dof_index += 1
 
         body_custom_attributes = parse_custom_attributes(body_attrib, builder_custom_attr_body, parsing_mode="mjcf")
-        link = builder.add_body(
+        link = builder.add_link(
             xform=world_xform,  # Use the composed world transform
             key=body_name,
             custom_attributes=body_custom_attributes,
@@ -665,12 +920,16 @@ def parse_mjcf(
                     joint_type = JointType.FIXED
                 elif len(angular_axes) == 1:
                     joint_type = JointType.REVOLUTE
+                elif convert_3d_hinge_to_ball_joints and len(angular_axes) == 3:
+                    joint_type = JointType.BALL
             elif len(linear_axes) == 1 and len(angular_axes) == 0:
                 joint_type = JointType.PRISMATIC
 
-        if len(freejoint_tags) > 0 and parent == -1 and (base_joint is not None or floating is not None):
+        if joint_type == JointType.FREE and parent == -1 and (base_joint is not None or floating is not None):
             joint_pos = joint_pos[0] if len(joint_pos) > 0 else wp.vec3(0.0, 0.0, 0.0)
-            _xform = wp.transform(body_pos_for_joints + joint_pos, body_ori_for_joints)
+            # Rotate joint_pos by body orientation before adding to body position
+            rotated_joint_pos = wp.quat_rotate(body_ori_for_joints, joint_pos)
+            _xform = wp.transform(body_pos_for_joints + rotated_joint_pos, body_ori_for_joints)
 
             if base_joint is not None:
                 # in case of a given base joint, the position is applied first, the rotation only
@@ -687,30 +946,32 @@ def parse_mjcf(
                         "y": [0.0, 1.0, 0.0],
                         "z": [0.0, 0.0, 1.0],
                     }
-                    builder.add_joint_d6(
-                        linear_axes=[ModelBuilder.JointDofConfig(axis=axes[a]) for a in linear_axes],
-                        angular_axes=[ModelBuilder.JointDofConfig(axis=axes[a]) for a in angular_axes],
-                        parent_xform=base_parent_xform,
-                        child_xform=base_child_xform,
-                        parent=-1,
-                        child=link,
-                        key="base_joint",
+                    joint_indices.append(
+                        builder.add_joint_d6(
+                            linear_axes=[ModelBuilder.JointDofConfig(axis=axes[a]) for a in linear_axes],
+                            angular_axes=[ModelBuilder.JointDofConfig(axis=axes[a]) for a in angular_axes],
+                            parent_xform=base_parent_xform,
+                            child_xform=base_child_xform,
+                            parent=-1,
+                            child=link,
+                            key="base_joint",
+                        )
                     )
                 elif isinstance(base_joint, dict):
                     base_joint["parent"] = -1
-                    base_joint["child"] = root
+                    base_joint["child"] = link
                     base_joint["parent_xform"] = base_parent_xform
                     base_joint["child_xform"] = base_child_xform
                     base_joint["key"] = "base_joint"
-                    builder.add_joint(**base_joint)
+                    joint_indices.append(builder.add_joint(**base_joint))
                 else:
                     raise ValueError(
                         "base_joint must be a comma-separated string of joint axes or a dict with joint parameters"
                     )
             elif floating is not None and floating:
-                builder.add_joint_free(link, key="floating_base")
+                joint_indices.append(builder.add_joint_free(link, key="floating_base"))
             else:
-                builder.add_joint_fixed(-1, link, parent_xform=_xform, key="fixed_base")
+                joint_indices.append(builder.add_joint_fixed(-1, link, parent_xform=world_xform, key="fixed_base"))
 
         else:
             joint_pos = joint_pos[0] if len(joint_pos) > 0 else wp.vec3(0.0, 0.0, 0.0)
@@ -718,110 +979,42 @@ def parse_mjcf(
                 joint_name = [f"{body_name}_joint"]
             if joint_type == JointType.FREE:
                 assert parent == -1, "Free joints must have the world body as parent"
-                builder.add_joint_free(
-                    link,
-                    key="_".join(joint_name),
-                    custom_attributes=joint_custom_attributes,
+                joint_indices.append(
+                    builder.add_joint_free(
+                        link,
+                        key="_".join(joint_name),
+                        custom_attributes=joint_custom_attributes,
+                    )
                 )
             else:
-                # TODO parse ref, springref values from joint_attrib
-                builder.add_joint(
-                    joint_type,
-                    parent=parent,
-                    child=link,
-                    linear_axes=linear_axes,
-                    angular_axes=angular_axes,
-                    key="_".join(joint_name),
-                    parent_xform=wp.transform(body_pos_for_joints + joint_pos, body_ori_for_joints),
-                    child_xform=wp.transform(joint_pos, wp.quat_identity()),
-                    custom_attributes=joint_custom_attributes | dof_custom_attributes,
+                # When parent is world (-1), use world_xform to respect the xform argument
+                if parent == -1:
+                    parent_xform_for_joint = world_xform * wp.transform(joint_pos, wp.quat_identity())
+                else:
+                    # Rotate joint_pos by body orientation before adding to body position
+                    rotated_joint_pos = wp.quat_rotate(body_ori_for_joints, joint_pos)
+                    parent_xform_for_joint = wp.transform(body_pos_for_joints + rotated_joint_pos, body_ori_for_joints)
+
+                joint_indices.append(
+                    builder.add_joint(
+                        joint_type,
+                        parent=parent,
+                        child=link,
+                        linear_axes=linear_axes,
+                        angular_axes=angular_axes,
+                        key="_".join(joint_name),
+                        parent_xform=parent_xform_for_joint,
+                        child_xform=wp.transform(joint_pos, wp.quat_identity()),
+                        custom_attributes=joint_custom_attributes | dof_custom_attributes,
+                    )
                 )
 
         # -----------------
-        # add shapes
+        # add shapes (using shared helper for visual/collider partitioning)
 
         geoms = body.findall("geom")
-        visuals = []
-        colliders = []
-        for geo_count, geom in enumerate(geoms):
-            geom_defaults = defaults
-            if "class" in geom.attrib:
-                geom_class = geom.attrib["class"]
-                ignore_geom = False
-                for pattern in ignore_classes:
-                    if re.match(pattern, geom_class):
-                        ignore_geom = True
-                        break
-                if ignore_geom:
-                    continue
-                if geom_class in class_defaults:
-                    geom_defaults = merge_attrib(defaults, class_defaults[geom_class])
-            if "geom" in geom_defaults:
-                geom_attrib = merge_attrib(geom_defaults["geom"], geom.attrib)
-            else:
-                geom_attrib = geom.attrib
-
-            geom_name = geom_attrib.get("name", f"{body_name}_geom_{geo_count}")
-
-            contype = geom_attrib.get("contype", 1)
-            conaffinity = geom_attrib.get("conaffinity", 1)
-            collides_with_anything = not (int(contype) == 0 and int(conaffinity) == 0)
-
-            if "class" in geom.attrib:
-                neither_visual_nor_collider = True
-                for pattern in visual_classes:
-                    if re.match(pattern, geom_class):
-                        visuals.append(geom)
-                        neither_visual_nor_collider = False
-                        break
-                for pattern in collider_classes:
-                    if re.match(pattern, geom_class):
-                        colliders.append(geom)
-                        neither_visual_nor_collider = False
-                        break
-                if neither_visual_nor_collider:
-                    if no_class_as_colliders and collides_with_anything:
-                        colliders.append(geom)
-                    else:
-                        visuals.append(geom)
-            else:
-                no_class_class = "collision" if no_class_as_colliders else "visual"
-                if verbose:
-                    print(f"MJCF parsing shape {geom_name} issue: no class defined for geom, assuming {no_class_class}")
-                if no_class_as_colliders and collides_with_anything:
-                    colliders.append(geom)
-                else:
-                    visuals.append(geom)
-
-        if parse_visuals_as_colliders:
-            colliders = visuals
-        elif parse_visuals:
-            s = parse_shapes(
-                defaults,
-                body_name,
-                link,
-                geoms=visuals,
-                density=0.0,
-                just_visual=True,
-                visible=not hide_visuals,
-            )
-            visual_shapes.extend(s)
-
-        show_colliders = force_show_colliders
-        if parse_visuals_as_colliders:
-            show_colliders = True
-        elif len(visuals) == 0 or not parse_visuals:
-            # we need to show the collision shapes since there are no visual shapes (or we're not loading them)
-            show_colliders = True
-
-        parse_shapes(
-            defaults,
-            body_name,
-            link,
-            geoms=colliders,
-            density=default_shape_density,
-            visible=show_colliders,
-        )
+        body_visual_shapes = _process_body_geoms(geoms, defaults, body_name, link)
+        visual_shapes.extend(body_visual_shapes)
 
         # Parse sites (non-colliding reference points)
         if parse_sites:
@@ -902,26 +1095,60 @@ def parse_mjcf(
                 _incoming_defaults = defaults
             else:
                 _incoming_defaults = merge_attrib(defaults, class_defaults[_childclass])
-            parse_body(child, link, _incoming_defaults, childclass=_childclass, parent_world_xform=world_xform)
+            parse_body(child, link, _incoming_defaults, childclass=_childclass, incoming_xform=world_xform)
+
+        # Process frame elements within this body
+        # Use body's childclass if declared, otherwise inherit from parent
+        frame_childclass = body.get("childclass") or childclass
+        frame_defaults = (
+            merge_attrib(defaults, class_defaults.get(frame_childclass, {})) if frame_childclass else defaults
+        )
+        process_frames(
+            body.findall("frame"),
+            parent_body=link,
+            defaults=frame_defaults,
+            childclass=frame_childclass,
+            world_xform=world_xform,
+            body_relative_xform=wp.transform_identity(),  # Geoms/sites need body-relative coords
+        )
 
     def parse_equality_constraints(equality):
         def parse_common_attributes(element):
             return {
                 "name": element.attrib.get("name"),
                 "active": element.attrib.get("active", "true").lower() == "true",
-                "solref": element.attrib.get("solref"),
-                "solimp": element.attrib.get("solimp"),
             }
+
+        def get_site_body_and_anchor(site_name: str) -> tuple[int, wp.vec3] | None:
+            """Look up a site by name and return its body index and position (anchor).
+
+            Returns:
+                Tuple of (body_idx, anchor_position) or None if site not found or not a site.
+            """
+            if site_name not in builder.shape_key:
+                if verbose:
+                    print(f"Warning: Site '{site_name}' not found")
+                return None
+            site_idx = builder.shape_key.index(site_name)
+            if not (builder.shape_flags[site_idx] & ShapeFlags.SITE):
+                if verbose:
+                    print(f"Warning: Shape '{site_name}' is not a site")
+                return None
+            body_idx = builder.shape_body[site_idx]
+            site_xform = builder.shape_transform[site_idx]
+            anchor = wp.vec3(site_xform[0], site_xform[1], site_xform[2])
+            return (body_idx, anchor)
 
         for connect in equality.findall("connect"):
             common = parse_common_attributes(connect)
+            custom_attrs = parse_custom_attributes(connect.attrib, builder_custom_attr_eq, parsing_mode="mjcf")
             body1_name = connect.attrib.get("body1", "").replace("-", "_") if connect.attrib.get("body1") else None
             body2_name = (
                 connect.attrib.get("body2", "worldbody").replace("-", "_") if connect.attrib.get("body2") else None
             )
             anchor = connect.attrib.get("anchor")
-
             site1 = connect.attrib.get("site1")
+            site2 = connect.attrib.get("site2")
 
             if body1_name and anchor:
                 if verbose:
@@ -938,20 +1165,48 @@ def parse_mjcf(
                     anchor=anchor_vec,
                     key=common["name"],
                     enabled=common["active"],
+                    custom_attributes=custom_attrs,
                 )
-
-            if site1:  # Implement site-based connect after Newton supports sites
-                print("Warning: MuJoCo sites are not yet supported in Newton.")
+            elif site1:
+                if site2:
+                    # Site-based connect: both site1 and site2 must be specified
+                    site1_info = get_site_body_and_anchor(site1)
+                    site2_info = get_site_body_and_anchor(site2)
+                    if site1_info is None or site2_info is None:
+                        if verbose:
+                            print(f"Warning: Connect constraint '{common['name']}' failed.")
+                        continue
+                    body1_idx, anchor_vec = site1_info
+                    body2_idx, _ = site2_info
+                    if verbose:
+                        print(
+                            f"Connect constraint (site-based): site '{site1}' on body {body1_idx} to body {body2_idx}"
+                        )
+                    builder.add_equality_constraint_connect(
+                        body1=body1_idx,
+                        body2=body2_idx,
+                        anchor=anchor_vec,
+                        key=common["name"],
+                        enabled=common["active"],
+                        custom_attributes=custom_attrs,
+                    )
+                else:
+                    if verbose:
+                        print(
+                            f"Warning: Connect constraint '{common['name']}' has site1 but no site2. "
+                            "When using sites, both site1 and site2 must be specified. Skipping."
+                        )
 
         for weld in equality.findall("weld"):
             common = parse_common_attributes(weld)
+            custom_attrs = parse_custom_attributes(weld.attrib, builder_custom_attr_eq, parsing_mode="mjcf")
             body1_name = weld.attrib.get("body1", "").replace("-", "_") if weld.attrib.get("body1") else None
             body2_name = weld.attrib.get("body2", "worldbody").replace("-", "_") if weld.attrib.get("body2") else None
             anchor = weld.attrib.get("anchor", "0 0 0")
             relpose = weld.attrib.get("relpose", "0 1 0 0 0 0 0")
             torquescale = weld.attrib.get("torquescale")
-
             site1 = weld.attrib.get("site1")
+            site2 = weld.attrib.get("site2")
 
             if body1_name:
                 if verbose:
@@ -976,13 +1231,46 @@ def parse_mjcf(
                     torquescale=torquescale,
                     key=common["name"],
                     enabled=common["active"],
+                    custom_attributes=custom_attrs,
                 )
-
-            if site1:  # Implement site-based weld after Newton supports sites
-                print("Warning: MuJoCo sites are not yet supported in Newton.")
+            elif site1:
+                if site2:
+                    # Site-based weld: both site1 and site2 must be specified
+                    site1_info = get_site_body_and_anchor(site1)
+                    site2_info = get_site_body_and_anchor(site2)
+                    if site1_info is None or site2_info is None:
+                        if verbose:
+                            print(f"Warning: Weld constraint '{common['name']}' failed.")
+                        continue
+                    body1_idx, _ = site1_info
+                    body2_idx, anchor_vec = site2_info
+                    relpose_list = [float(x) for x in relpose.split()]
+                    relpose_transform = wp.transform(
+                        wp.vec3(relpose_list[0], relpose_list[1], relpose_list[2]),
+                        wp.quat(relpose_list[4], relpose_list[5], relpose_list[6], relpose_list[3]),
+                    )
+                    if verbose:
+                        print(f"Weld constraint (site-based): body {body1_idx} to body {body2_idx}")
+                    builder.add_equality_constraint_weld(
+                        body1=body1_idx,
+                        body2=body2_idx,
+                        anchor=anchor_vec,
+                        relpose=relpose_transform,
+                        torquescale=torquescale,
+                        key=common["name"],
+                        enabled=common["active"],
+                        custom_attributes=custom_attrs,
+                    )
+                else:
+                    if verbose:
+                        print(
+                            f"Warning: Weld constraint '{common['name']}' has site1 but no site2. "
+                            "When using sites, both site1 and site2 must be specified. Skipping."
+                        )
 
         for joint in equality.findall("joint"):
             common = parse_common_attributes(joint)
+            custom_attrs = parse_custom_attributes(joint.attrib, builder_custom_attr_eq, parsing_mode="mjcf")
             joint1_name = joint.attrib.get("joint1")
             joint2_name = joint.attrib.get("joint2")
             polycoef = joint.attrib.get("polycoef", "0 1 0 0 0")
@@ -1004,6 +1292,7 @@ def parse_mjcf(
                     polycoef=[float(x) for x in polycoef.split()],
                     key=common["name"],
                     enabled=common["active"],
+                    custom_attributes=custom_attrs,
                 )
 
         # add support for types "tendon" and "flex" once Newton supports them
@@ -1013,7 +1302,7 @@ def parse_mjcf(
 
     visual_shapes = []
     start_shape_count = len(builder.shape_type)
-    builder.add_articulation(key=root.attrib.get("model"))
+    joint_indices = []  # Collect joint indices as we create them
 
     world = root.find("worldbody")
     world_class = get_class(world)
@@ -1023,7 +1312,7 @@ def parse_mjcf(
     # add bodies
 
     for body in world.findall("body"):
-        parse_body(body, -1, world_defaults, parent_world_xform=xform)
+        parse_body(body, -1, world_defaults, incoming_xform=xform)
 
     # -----------------
     # add static geoms
@@ -1047,11 +1336,226 @@ def parse_mjcf(
         )
 
     # -----------------
+    # process frame elements at worldbody level
+
+    process_frames(
+        world.findall("frame"),
+        parent_body=-1,
+        defaults=world_defaults,
+        childclass=None,
+        world_xform=xform,
+        body_relative_xform=None,  # Static geoms use world coords
+    )
+
+    # -----------------
     # add equality constraints
 
     equality = root.find("equality")
     if equality is not None and not skip_equality_constraints:
         parse_equality_constraints(equality)
+
+    # -----------------
+    # parse contact pairs
+
+    # Get custom attributes with custom frequency for pair parsing
+    # Exclude pair_geom1/pair_geom2/pair_world as they're handled specially (geom name lookup, world assignment)
+    builder_custom_attr_pair: list[ModelBuilder.CustomAttribute] = [
+        attr
+        for attr in builder.custom_attributes.values()
+        if isinstance(attr.frequency_key, str)
+        and attr.name.startswith("pair_")
+        and attr.name not in ("pair_geom1", "pair_geom2", "pair_world")
+    ]
+
+    # Only parse contact pairs if custom attributes are registered
+    has_pair_attrs = "mujoco:pair_geom1" in builder.custom_attributes
+    contact = root.find("contact")
+    if contact is not None and has_pair_attrs:
+        # Parse <pair> elements - explicit contact pairs with custom properties
+        for pair in contact.findall("pair"):
+            geom1_name = pair.attrib.get("geom1")
+            geom2_name = pair.attrib.get("geom2")
+
+            if not geom1_name or not geom2_name:
+                if verbose:
+                    print("Warning: <pair> element missing geom1 or geom2 attribute, skipping")
+                continue
+
+            # Look up shape indices by geom name
+            try:
+                geom1_idx = builder.shape_key.index(geom1_name)
+            except ValueError:
+                if verbose:
+                    print(f"Warning: <pair> references unknown geom '{geom1_name}', skipping")
+                continue
+
+            try:
+                geom2_idx = builder.shape_key.index(geom2_name)
+            except ValueError:
+                if verbose:
+                    print(f"Warning: <pair> references unknown geom '{geom2_name}', skipping")
+                continue
+
+            # Parse attributes using the standard custom attribute parsing
+            pair_attrs = parse_custom_attributes(pair.attrib, builder_custom_attr_pair, parsing_mode="mjcf")
+
+            # Build values dict for all pair attributes
+            pair_values: dict[str, Any] = {
+                "mujoco:pair_world": builder.current_world,
+                "mujoco:pair_geom1": geom1_idx,
+                "mujoco:pair_geom2": geom2_idx,
+            }
+            # Add remaining attributes with parsed values or defaults
+            for attr in builder_custom_attr_pair:
+                pair_values[attr.key] = pair_attrs.get(attr.key, attr.default)
+
+            builder.add_custom_values(**pair_values)
+
+            if verbose:
+                print(f"Parsed contact pair: {geom1_name} ({geom1_idx}) <-> {geom2_name} ({geom2_idx})")
+
+    # -----------------
+    # Parse all fixed tendons in a single tendon section.
+
+    # Get variable-length custom attributes for tendon parsing (frequency="tendon")
+    # Exclude tendon_world, tendon_joint_adr, tendon_joint_num as they're handled specially
+    builder_custom_attr_tendon: list[ModelBuilder.CustomAttribute] = [
+        attr
+        for attr in builder.custom_attributes.values()
+        if isinstance(attr.frequency_key, str)
+        and attr.name.startswith("tendon_")
+        and attr.name not in ("tendon_world", "tendon_joint_adr", "tendon_joint_num", "tendon_joint", "tendon_coef")
+    ]
+
+    def parse_tendons(tendon_section):
+        for fixed in tendon_section.findall("fixed"):
+            tendon_name = fixed.attrib.get("name", "")
+
+            # Parse joint elements within this fixed tendon
+            joint_entries = []
+            for joint_elem in fixed.findall("joint"):
+                joint_name = joint_elem.attrib.get("joint")
+                coef_str = joint_elem.attrib.get("coef", "1.0")
+
+                if not joint_name:
+                    if verbose:
+                        print(f"Warning: <joint> in tendon '{tendon_name}' missing joint attribute, skipping")
+                    continue
+
+                # Look up joint index by name
+                try:
+                    joint_idx = builder.joint_key.index(joint_name)
+                except ValueError:
+                    if verbose:
+                        print(
+                            f"Warning: Tendon '{tendon_name}' references unknown joint '{joint_name}', skipping joint"
+                        )
+                    continue
+
+                coef = float(coef_str)
+                joint_entries.append((joint_idx, coef))
+
+            if not joint_entries:
+                if verbose:
+                    print(f"Warning: Fixed tendon '{tendon_name}' has no valid joint elements, skipping")
+                continue
+
+            # Parse tendon-level attributes using the standard custom attribute parsing
+            tendon_attrs = parse_custom_attributes(fixed.attrib, builder_custom_attr_tendon, parsing_mode="mjcf")
+
+            # Determine wrap array start index
+            tendon_joint_attr = builder.custom_attributes.get("mujoco:tendon_joint")
+            joint_start = len(tendon_joint_attr.values) if tendon_joint_attr and tendon_joint_attr.values else 0
+
+            # Add joints to the joint arrays
+            for joint_idx, coef in joint_entries:
+                builder.add_custom_values(
+                    **{
+                        "mujoco:tendon_joint": joint_idx,
+                        "mujoco:tendon_coef": coef,
+                    }
+                )
+
+            # Build values dict for tendon-level attributes
+            tendon_values: dict[str, Any] = {
+                "mujoco:tendon_world": builder.current_world,
+                "mujoco:tendon_joint_adr": joint_start,
+                "mujoco:tendon_joint_num": len(joint_entries),
+            }
+            # Add remaining attributes with parsed values or defaults
+            for attr in builder_custom_attr_tendon:
+                tendon_values[attr.key] = tendon_attrs.get(attr.key, attr.default)
+
+            builder.add_custom_values(**tendon_values)
+
+            if verbose:
+                joint_names_str = ", ".join(f"{builder.joint_key[j]}*{c}" for j, c in joint_entries)
+                print(f"Parsed fixed tendon: {tendon_name} ({joint_names_str})")
+
+    # -----------------
+    # parse actuators
+
+    def parse_actuators(actuator_section):
+        """Parse actuators and set target_ke/target_kd for joints."""
+        for position_actuator in actuator_section.findall("position"):
+            joint_name = position_actuator.attrib.get("joint")
+            if not joint_name:
+                continue
+
+            if joint_name not in builder.joint_key:
+                if verbose:
+                    print(f"Warning: Actuator references unknown joint '{joint_name}'")
+                continue
+
+            joint_idx = builder.joint_key.index(joint_name)
+            qd_start = builder.joint_qd_start[joint_idx]
+            lin_dofs, ang_dofs = builder.joint_dof_dim[joint_idx]
+            total_dofs = lin_dofs + ang_dofs
+
+            kp = parse_float(position_actuator.attrib, "kp", 0.0)
+            kv = parse_float(position_actuator.attrib, "kv", 0.0)
+
+            for i in range(total_dofs):
+                dof_idx = qd_start + i
+                builder.joint_target_ke[dof_idx] = kp
+                builder.joint_target_kd[dof_idx] = kv
+
+            if verbose:
+                print(f"Position actuator on joint '{joint_name}': kp={kp}, kv={kv}")
+
+        for velocity_actuator in actuator_section.findall("velocity"):
+            joint_name = velocity_actuator.attrib.get("joint")
+            if not joint_name:
+                continue
+
+            if joint_name not in builder.joint_key:
+                if verbose:
+                    print(f"Warning: Actuator references unknown joint '{joint_name}'")
+                continue
+
+            joint_idx = builder.joint_key.index(joint_name)
+            qd_start = builder.joint_qd_start[joint_idx]
+            lin_dofs, ang_dofs = builder.joint_dof_dim[joint_idx]
+            total_dofs = lin_dofs + ang_dofs
+            kv = parse_float(velocity_actuator.attrib, "kv", 0.0)
+            for i in range(total_dofs):
+                dof_idx = qd_start + i
+                builder.joint_target_kd[dof_idx] = kv
+
+            if verbose:
+                print(f"Velocity actuator on joint '{joint_name}': kv={kv}")
+
+    # Only parse tendons if custom tendon attributes are registered
+    has_tendon_attrs = "mujoco:tendon_world" in builder.custom_attributes
+    if has_tendon_attrs:
+        # Find all sections marked <tendon></tendon>
+        tendon_sections = root.findall(".//tendon")
+        for tendon_section in tendon_sections:
+            parse_tendons(tendon_section)
+
+    actuator_section = root.find("actuator")
+    if actuator_section is not None:
+        parse_actuators(actuator_section)
 
     # -----------------
 
@@ -1065,6 +1569,11 @@ def parse_mjcf(
         for i in range(start_shape_count, end_shape_count):
             for j in range(i + 1, end_shape_count):
                 builder.shape_collision_filter_pairs.append((i, j))
+
+    # Create articulation from all collected joints
+    if joint_indices:
+        articulation_key = root.attrib.get("model")
+        builder.add_articulation(joints=joint_indices, key=articulation_key)
 
     if collapse_fixed_joints:
         builder.collapse_fixed_joints()

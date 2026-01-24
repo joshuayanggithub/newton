@@ -33,7 +33,6 @@ wp.config.enable_backward = False
 
 import newton
 import newton.examples
-import newton.utils
 
 
 class Example:
@@ -57,10 +56,8 @@ class Example:
         mjcf_filename = newton.examples.get_asset("nv_humanoid.xml")
 
         articulation_builder = newton.ModelBuilder()
-        newton.solvers.SolverMuJoCo.register_custom_attributes(articulation_builder)
-        newton.utils.parse_mjcf(
+        articulation_builder.add_mjcf(
             mjcf_filename,
-            articulation_builder,
             ignore_names=["floor", "ground"],
             up_axis="Z",
         )
@@ -77,7 +74,7 @@ class Example:
             articulation_builder.joint_q[7:] = self.rng.uniform(
                 -1.0, 1.0, size=(len(articulation_builder.joint_q) - 7,)
             ).tolist()
-            builder.add_builder(articulation_builder, xform=wp.transform(pos, wp.quat_identity()))
+            builder.add_world(articulation_builder, xform=wp.transform(pos, wp.quat_identity()))
         builder.add_ground_plane()
 
         # Finalize model
@@ -91,6 +88,7 @@ class Example:
             integrator="euler",
             iterations=10,
             ls_iterations=5,
+            njmax=100,
         )
 
         self.state_0, self.state_1 = self.model.state(), self.model.state()
@@ -124,7 +122,7 @@ class Example:
         self.viewer.log_state(self.state_0)  # ViewerFile automatically records this
         self.viewer.end_frame()
 
-    def test(self):
+    def test_final(self):
         pass
 
 

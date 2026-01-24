@@ -28,11 +28,11 @@
 ###########################################################################
 import numpy as np
 import warp as wp
-import warp.render
 
 import newton
 import newton.examples
 from newton.tests.unittest_utils import most
+from newton.utils import bourke_color_map
 
 
 @wp.kernel
@@ -183,7 +183,7 @@ class Example:
         self.train_iter += 1
         self.loss_history.append(self.loss.numpy()[0])
 
-    def test(self):
+    def test_final(self):
         assert all(np.array(self.loss_history) < 300.0)
         assert most(np.diff(self.loss_history[:-1]) < -1.0)
 
@@ -211,7 +211,7 @@ class Example:
                 f"/traj_{self.train_iter - 1}",
                 wp.array(traj_verts[0:-1], dtype=wp.vec3),
                 wp.array(traj_verts[1:], dtype=wp.vec3),
-                wp.render.bourke_color_map(0.0, 269.0, self.loss.numpy()[0]),
+                bourke_color_map(0.0, 269.0, self.loss.numpy()[0]),
             )
             self.viewer.end_frame()
 

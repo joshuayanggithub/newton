@@ -19,12 +19,13 @@ from pxr import Usd, UsdGeom
 
 import newton
 import newton.examples
+import newton.usd
 import newton.utils
 from newton import Mesh, ParticleFlags
 
 
 class Example:
-    def __init__(self, viewer):
+    def __init__(self, viewer, args=None):
         # setup simulation parameters first
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
@@ -49,19 +50,23 @@ class Example:
             garment_usd_name = "Women_Sweatshirt"
 
             usd_stage = Usd.Stage.Open(str(asset_path / "garments" / (garment_usd_name + ".usd")))
-            usd_geom_garment = UsdGeom.Mesh(usd_stage.GetPrimAtPath(str("/Root/" + garment_usd_name + "/Root_Garment")))
+            usd_prim_garment = usd_stage.GetPrimAtPath(str("/Root/" + garment_usd_name + "/Root_Garment"))
 
-            garment_prim = UsdGeom.PrimvarsAPI(usd_geom_garment.GetPrim()).GetPrimvar("st")
-            garment_mesh_indices = np.array(usd_geom_garment.GetFaceVertexIndicesAttr().Get())
-            garment_mesh_points = np.array(usd_geom_garment.GetPointsAttr().Get())
+            garment_mesh = newton.usd.get_mesh(usd_prim_garment, load_uvs=True)
+            garment_mesh_indices = garment_mesh.indices
+            garment_mesh_points = garment_mesh.vertices
+            garment_mesh_uv = garment_mesh.uvs * 1e-3
+
+            # Load UV indices separately (not part of Mesh class)
+            garment_prim = UsdGeom.PrimvarsAPI(usd_prim_garment).GetPrimvar("st")
             garment_mesh_uv_indices = np.array(garment_prim.GetIndices())
-            garment_mesh_uv = np.array(garment_prim.Get()) * 1e-3
 
             # Avatar
             usd_stage = Usd.Stage.Open(str(asset_path / "avatars" / "Female.usd"))
-            usd_geom_avatar = UsdGeom.Mesh(usd_stage.GetPrimAtPath("/Root/Female/Root_SkinnedMesh_Avatar_0_Sub_2"))
-            avatar_mesh_indices = np.array(usd_geom_avatar.GetFaceVertexIndicesAttr().Get())
-            avatar_mesh_points = np.array(usd_geom_avatar.GetPointsAttr().Get())
+            usd_prim_avatar = usd_stage.GetPrimAtPath("/Root/Female/Root_SkinnedMesh_Avatar_0_Sub_2")
+            avatar_mesh = newton.usd.get_mesh(usd_prim_avatar)
+            avatar_mesh_indices = avatar_mesh.indices
+            avatar_mesh_points = avatar_mesh.vertices
 
             builder.add_aniso_cloth_mesh(
                 pos=wp.vec3(0, 0, 0),
@@ -135,7 +140,10 @@ class Example:
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.contacts = self.model.collide(self.state_0)
+
+        # Create collision pipeline (default: unified)
+        self.collision_pipeline = newton.examples.create_collision_pipeline(self.model, args)
+        self.contacts = self.model.collide(self.state_0, collision_pipeline=self.collision_pipeline)
 
         self.viewer.set_model(self.model)
 
@@ -150,7 +158,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        self.contacts = self.model.collide(self.state_0)
+        self.contacts = self.model.collide(self.state_0, collision_pipeline=self.collision_pipeline)
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
 
@@ -168,7 +176,7 @@ class Example:
 
         self.sim_time += self.frame_dt
 
-    def test(self):
+    def test_final(self):
         p_lower = wp.vec3(-0.5, -0.2, 0.9)
         p_upper = wp.vec3(0.5, 0.2, 1.6)
         newton.examples.test_particle_state(
@@ -189,6 +197,6 @@ if __name__ == "__main__":
     viewer, args = newton.examples.init()
 
     # Create example and run
-    example = Example(viewer)
+    example = Example(viewer, args)
 
     newton.examples.run(example, args)

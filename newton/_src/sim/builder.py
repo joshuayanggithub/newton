@@ -29,6 +29,7 @@ import numpy as np
 import warp as wp
 
 from ..core.types import (
+    MAXVAL,
     Axis,
     AxisType,
     Devicelike,
@@ -57,11 +58,12 @@ from ..geometry.inertia import validate_and_correct_inertia_kernel, verify_and_c
 from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_mesh
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets
-from .graph_coloring import ColoringAlgorithm, color_trimesh, combine_independent_particle_coloring
+from ..utils.mesh import MeshAdjacency
+from .graph_coloring import ColoringAlgorithm, color_rigid_bodies, color_trimesh, combine_independent_particle_coloring
 from .joints import (
-    JOINT_LIMIT_UNLIMITED,
     EqType,
     JointType,
+    get_joint_constraint_count,
     get_joint_dof_count,
 )
 from .model import Model, ModelAttributeAssignment, ModelAttributeFrequency
@@ -125,14 +127,14 @@ class ModelBuilder:
            builder.current_world = 0  # Following entities will be in world 0
            builder.add_body(...)
 
-    2. **Using add_builder()**: ALL entities from the sub-builder are assigned to the specified world::
+    2. **Using add_world()**: ALL entities from the sub-builder are assigned to a new world::
 
            robot = ModelBuilder()
            robot.add_body(...)  # World assignments here will be overridden
 
            main = ModelBuilder()
-           main.add_builder(robot, world=0)  # All robot entities -> world 0
-           main.add_builder(robot, world=1)  # All robot entities -> world 1
+           main.add_world(robot)  # All robot entities -> world 0
+           main.add_world(robot)  # All robot entities -> world 1
 
     Note:
         It is strongly recommended to use the ModelBuilder to construct a simulation rather
@@ -148,23 +150,30 @@ class ModelBuilder:
 
         density: float = 1000.0
         """The density of the shape material."""
-        ke: float = 1.0e5
-        """The contact elastic stiffness."""
-        kd: float = 1000.0
-        """The contact damping stiffness."""
+        ke: float = 1.0e3
+        """The contact elastic stiffness. Used by SemiImplicit, Featherstone, MuJoCo."""
+        kd: float = 100.0
+        """The contact damping coefficient. Used by SemiImplicit, Featherstone, MuJoCo."""
         kf: float = 1000.0
-        """The contact friction stiffness."""
+        """The friction damping coefficient. Used by SemiImplicit, Featherstone."""
         ka: float = 0.0
-        """The contact adhesion distance."""
+        """The contact adhesion distance. Used by SemiImplicit, Featherstone."""
         mu: float = 0.5
-        """The coefficient of friction."""
+        """The coefficient of friction. Used by all solvers."""
         restitution: float = 0.0
-        """The coefficient of restitution."""
+        """The coefficient of restitution. Used by XPBD. To take effect, enable restitution in solver constructor via ``enable_restitution=True``."""
+        torsional_friction: float = 0.25
+        """The coefficient of torsional friction (resistance to spinning at contact point). Used by XPBD, MuJoCo."""
+        rolling_friction: float = 0.0005
+        """The coefficient of rolling friction (resistance to rolling motion). Used by XPBD, MuJoCo."""
         thickness: float = 1e-5
-        """The thickness of the shape."""
+        """Outward offset from the shape's surface for collision detection.
+        Extends the effective collision surface outward by this amount. When two shapes collide,
+        their thicknesses are summed (thickness_a + thickness_b) to determine the total separation."""
         contact_margin: float | None = None
         """The contact margin for collision detection. If None, uses builder.rigid_contact_margin as default.
-        Note: contact_margin should be >= thickness for proper collision detection."""
+        AABBs are expanded by this value for broad phase detection. Must be >= thickness to ensure
+        collisions are not missed when thickened surfaces approach each other."""
         is_solid: bool = True
         """Indicates whether the shape is solid or hollow. Defaults to True."""
         collision_group: int = 1
@@ -179,6 +188,48 @@ class ModelBuilder:
         """Indicates whether the shape is visible in the simulation. Defaults to True."""
         is_site: bool = False
         """Indicates whether the shape is a site (non-colliding reference point). Directly setting this to True will NOT enforce site invariants. Use `mark_as_site()` or set via the `flags` property to ensure invariants. Defaults to False."""
+        sdf_narrow_band_range: tuple[float, float] = (-0.1, 0.1)
+        """The narrow band distance range (inner, outer) for SDF computation. Only used for mesh shapes when SDF is enabled."""
+        sdf_target_voxel_size: float | None = None
+        """Target voxel size for sparse SDF grid.
+        If provided, enables SDF generation and takes precedence over sdf_max_resolution.
+        Requires GPU since wp.Volume only supports CUDA. Only used for mesh shapes."""
+        sdf_max_resolution: int | None = None
+        """Maximum dimension for sparse SDF grid (must be divisible by 8).
+        If provided (and sdf_target_voxel_size is None), enables SDF-based mesh-mesh collision.
+        Set to None (default) to disable SDF generation for this shape (uses BVH-based collision for mesh-mesh instead).
+        Requires GPU since wp.Volume only supports CUDA. Only used for mesh shapes."""
+        is_hydroelastic: bool = False
+        """Whether the shape collides using SDF-based hydroelastics. For hydroelastic collisions, both participating shapes must have is_hydroelastic set to True. Defaults to False.
+
+        .. note::
+            Hydroelastic collision handling only works with volumetric shapes and in particular will not work for shapes like flat meshes or cloth.
+            This flag will be automatically set to False for planes and heightfields in :meth:`ModelBuilder.add_shape`.
+        """
+        k_hydro: float = 1.0e10
+        """Contact stiffness coefficient for hydroelastic collisions. Used by MuJoCo, Featherstone, SemiImplicit when is_hydroelastic is True.
+
+        .. note::
+            For MuJoCo, stiffness values will internally be scaled by masses.
+            Users should choose k_hydro to match their desired force-to-penetration ratio.
+        """
+
+        def validate(self) -> None:
+            """Validate ShapeConfig parameters."""
+            if self.sdf_max_resolution is not None and self.sdf_max_resolution % 8 != 0:
+                raise ValueError(
+                    f"sdf_max_resolution must be divisible by 8 (got {self.sdf_max_resolution}). "
+                    "This is required because SDF volumes are allocated in 8x8x8 tiles."
+                )
+            if (
+                self.is_hydroelastic
+                and self.has_shape_collision
+                and self.sdf_max_resolution is None
+                and self.sdf_target_voxel_size is None
+            ):
+                raise ValueError(
+                    "Hydroelastic shapes require an SDF. Set either sdf_max_resolution or sdf_target_voxel_size."
+                )
 
         def mark_as_site(self) -> None:
             """Marks this shape as a site and enforces all site invariants.
@@ -204,6 +255,7 @@ class ModelBuilder:
             shape_flags |= ShapeFlags.COLLIDE_SHAPES if self.has_shape_collision else 0
             shape_flags |= ShapeFlags.COLLIDE_PARTICLES if self.has_particle_collision else 0
             shape_flags |= ShapeFlags.SITE if self.is_site else 0
+            shape_flags |= ShapeFlags.HYDROELASTIC if self.is_hydroelastic else 0
             return shape_flags
 
         @flags.setter
@@ -211,6 +263,7 @@ class ModelBuilder:
             """Sets the flags for the shape."""
 
             self.is_visible = bool(value & ShapeFlags.VISIBLE)
+            self.is_hydroelastic = bool(value & ShapeFlags.HYDROELASTIC)
 
             # Check if SITE flag is being set
             is_site_flag = bool(value & ShapeFlags.SITE)
@@ -239,8 +292,8 @@ class ModelBuilder:
         def __init__(
             self,
             axis: AxisType | Vec3 = Axis.X,
-            limit_lower: float = -JOINT_LIMIT_UNLIMITED,
-            limit_upper: float = JOINT_LIMIT_UNLIMITED,
+            limit_lower: float = -MAXVAL,
+            limit_upper: float = MAXVAL,
             limit_ke: float = 1e4,
             limit_kd: float = 1e1,
             target_pos: float = 0.0,
@@ -253,11 +306,11 @@ class ModelBuilder:
             friction: float = 0.0,
         ):
             self.axis = wp.normalize(axis_to_vec3(axis))
-            """The 3D axis that this JointDofConfig object describes."""
+            """The 3D joint axis in the joint parent anchor frame."""
             self.limit_lower = limit_lower
-            """The lower position limit of the joint axis. Defaults to -JOINT_LIMIT_UNLIMITED (unlimited)."""
+            """The lower position limit of the joint axis. Defaults to -MAXVAL (unlimited)."""
             self.limit_upper = limit_upper
-            """The upper position limit of the joint axis. Defaults to JOINT_LIMIT_UNLIMITED (unlimited)."""
+            """The upper position limit of the joint axis. Defaults to MAXVAL (unlimited)."""
             self.limit_ke = limit_ke
             """The elastic stiffness of the joint axis limits. Defaults to 1e4."""
             self.limit_kd = limit_kd
@@ -289,8 +342,8 @@ class ModelBuilder:
             """Creates a JointDofConfig with no limits."""
             return ModelBuilder.JointDofConfig(
                 axis=axis,
-                limit_lower=-JOINT_LIMIT_UNLIMITED,
-                limit_upper=JOINT_LIMIT_UNLIMITED,
+                limit_lower=-MAXVAL,
+                limit_upper=MAXVAL,
                 target_pos=0.0,
                 target_vel=0.0,
                 target_ke=0.0,
@@ -317,8 +370,15 @@ class ModelBuilder:
         dtype: type
         """Warp dtype (e.g., wp.float32, wp.int32, wp.bool, wp.vec3) that is compatible with Warp arrays."""
 
-        frequency: ModelAttributeFrequency
-        """Frequency category (see :class:`ModelAttributeFrequency`) that determines how the attribute is indexed in the Model."""
+        frequency: ModelAttributeFrequency | str
+        """Frequency category that determines how the attribute is indexed in the Model.
+
+        Can be either:
+            - A :class:`ModelAttributeFrequency` enum value for built-in frequencies (BODY, SHAPE, JOINT, etc.)
+              Uses dict-based storage where keys are entity indices, allowing sparse assignment.
+            - A string for custom frequencies (e.g., ``"mujoco:pair"``). Uses list-based storage for
+              sequential data appended via :meth:`add_custom_values`. All attributes sharing the same
+              custom frequency must have the same count, validated at finalize time."""
 
         assignment: ModelAttributeAssignment = ModelAttributeAssignment.MODEL
         """Assignment category (see :class:`ModelAttributeAssignment`), defaults to :attr:`ModelAttributeAssignment.MODEL`"""
@@ -326,11 +386,31 @@ class ModelBuilder:
         namespace: str | None = None
         """Namespace for the attribute. If None, the attribute is added directly to the assigned object without a namespace."""
 
+        references: str | None = None
+        """For attributes containing entity indices, specifies how values are transformed during add_world/add_builder merging.
+
+        Built-in entity types (values are offset by entity count):
+            - ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``, ``"joint_coord"``, ``"articulation"``, ``"equality_constraint"``
+
+        Special handling:
+            - ``"world"``: Values are replaced with ``current_world`` (not offset)
+
+        Custom frequencies (values are offset by that frequency's count):
+            - Any custom frequency string, e.g., ``"mujoco:pair"``
+        """
+
         default: Any = None
         """Default value for the attribute. If None, the default value is determined based on the dtype."""
 
-        values: dict[int, Any] | None = None
-        """Dictionary mapping indices to specific values (overrides). If None, the attribute is not initialized with any values. Values can be assigned in subsequent ``ModelBuilder.add_*(..., custom_attributes={...})`` method calls for specific entities after the CustomAttribute has been added through the :meth:`ModelBuilder.add_custom_attribute` method."""
+        values: dict[int, Any] | list[Any] | None = None
+        """Storage for specific values (overrides).
+
+        For enum frequencies (BODY, SHAPE, etc.): dict[int, Any] mapping entity indices to values.
+        For string frequencies ("mujoco:pair", etc.): list[Any] for sequential custom data.
+
+        If None, the attribute is not initialized with any values. Values can be assigned in subsequent
+        ``ModelBuilder.add_*(..., custom_attributes={...})`` method calls for specific entities after
+        the CustomAttribute has been added through the :meth:`ModelBuilder.add_custom_attribute` method."""
 
         usd_attribute_name: str | None = None
         """Name of the corresponding USD attribute. If None, the USD attribute name ``"newton:<namespace>:<name>"`` is used."""
@@ -351,7 +431,7 @@ class ModelBuilder:
         """Transformer function that converts a URDF attribute value string to a valid Warp dtype. If undefined, the generic converter from :func:`newton.utils.parse_warp_value_from_string` is used."""
 
         def __post_init__(self):
-            """Initialize default values and ensure values dict exists."""
+            """Initialize default values and validate dtype compatibility."""
             # ensure dtype is a valid Warp dtype
             try:
                 _size = wp.types.type_size_in_bytes(self.dtype)
@@ -363,8 +443,10 @@ class ModelBuilder:
             # Set dtype-specific default value if none was provided
             if self.default is None:
                 self.default = self._default_for_dtype(self.dtype)
+
+            # Initialize values with correct container type based on frequency
             if self.values is None:
-                self.values = {}
+                self.values = self._create_empty_values_container()
             if self.usd_attribute_name is None:
                 self.usd_attribute_name = f"newton:{self.key}"
             if self.mjcf_attribute_name is None:
@@ -388,9 +470,54 @@ class ModelBuilder:
             """Return the full name of the attribute, formatted as "namespace:name" or "name" if no namespace is specified."""
             return f"{self.namespace}:{self.name}" if self.namespace else self.name
 
+        @property
+        def frequency_key(self) -> ModelAttributeFrequency | str:
+            """Return the resolved frequency, with namespace prepended for custom string frequencies.
+
+            For string frequencies: returns "namespace:frequency" if namespace is set, otherwise just "frequency".
+            For enum frequencies: returns the enum value unchanged.
+            """
+            if isinstance(self.frequency, str):
+                return (
+                    f"{self.namespace}:{self.frequency}"
+                    if self.namespace and ":" not in self.frequency
+                    else self.frequency
+                )
+            return self.frequency
+
+        @property
+        def is_custom_frequency(self) -> bool:
+            """Check if this attribute uses a custom (string) frequency.
+
+            Returns:
+                True if the frequency is a string (custom frequency), False if it's a
+                ModelAttributeFrequency enum (built-in frequency like BODY, SHAPE, etc.).
+            """
+            return isinstance(self.frequency, str)
+
+        def _create_empty_values_container(self) -> list | dict:
+            """Create appropriate empty container based on frequency type."""
+            return [] if self.is_custom_frequency else {}
+
+        def _get_values_count(self) -> int:
+            """Get current count of values in this attribute."""
+            if self.values is None:
+                return 0
+            return len(self.values)
+
         def build_array(self, count: int, device: Devicelike | None = None, requires_grad: bool = False) -> wp.array:
             """Build wp.array from count, dtype, default and overrides."""
-            arr = [self.values.get(i, self.default) for i in range(count)]
+            if self.values is None or len(self.values) == 0:
+                # No values provided, use default for all
+                arr = [self.default] * count
+            elif self.is_custom_frequency:
+                # Custom frequency: vals is a list, replace None with defaults and pad/truncate as needed
+                arr = [val if val is not None else self.default for val in self.values]
+                arr = arr + [self.default] * max(0, count - len(arr))
+                arr = arr[:count]  # Truncate if needed
+            else:
+                # Enum frequency: vals is a dict, use get() to fill gaps with defaults
+                arr = [self.values.get(i, self.default) for i in range(count)]
             return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
 
     def __init__(self, up_axis: AxisType = Axis.Z, gravity: float = -9.81):
@@ -432,27 +559,28 @@ class ModelBuilder:
         # endregion
 
         # region compiler settings (similar to MuJoCo)
-        self.balance_inertia = True
+        self.balance_inertia: bool = True
         """Whether to automatically correct rigid body inertia tensors that violate the triangle inequality.
         When True, adds a scalar multiple of the identity matrix to preserve rotation structure while
         ensuring physical validity (I1 + I2 >= I3 for principal moments). Default: True."""
 
-        self.bound_mass = None
+        self.bound_mass: float | None = None
         """Minimum allowed mass value for rigid bodies. If set, any body mass below this value will be
         clamped to this minimum. Set to None to disable mass clamping. Default: None."""
 
-        self.bound_inertia = None
+        self.bound_inertia: float | None = None
         """Minimum allowed eigenvalue for rigid body inertia tensors. If set, ensures all principal
         moments of inertia are at least this value. Set to None to disable inertia eigenvalue
         clamping. Default: None."""
 
-        self.validate_inertia_detailed = False
+        self.validate_inertia_detailed: bool = False
         """Whether to use detailed (slower) inertia validation that provides per-body warnings.
         When False, uses a fast GPU kernel that reports only the total number of corrected bodies
         and directly assigns the corrected arrays to the Model (ModelBuilder state is not updated).
         When True, uses a CPU implementation that reports specific issues for each body and updates
         the ModelBuilder's internal state.
         Default: False."""
+
         # endregion
 
         # particles
@@ -483,6 +611,9 @@ class ModelBuilder:
         self.shape_material_ka = []
         self.shape_material_mu = []
         self.shape_material_restitution = []
+        self.shape_material_torsional_friction = []
+        self.shape_material_rolling_friction = []
+        self.shape_material_k_hydro = []
         self.shape_contact_margin = []
         # collision groups within collisions are handled
         self.shape_collision_group = []
@@ -490,9 +621,17 @@ class ModelBuilder:
         self.shape_collision_radius = []
         # world index for each shape
         self.shape_world = []
+        # SDF parameters per shape
+        self.shape_sdf_narrow_band_range = []
+        self.shape_sdf_target_voxel_size = []
+        self.shape_sdf_max_resolution = []
+
+        # Mesh SDF storage (volumes kept for reference counting, SDFData array created at finalize)
 
         # filtering to ignore certain collision pairs
         self.shape_collision_filter_pairs: list[tuple[int, int]] = []
+
+        self._requested_state_attributes: set[str] = set()
 
         # springs
         self.spring_indices = []
@@ -536,14 +675,16 @@ class ModelBuilder:
         self.body_q = []
         self.body_qd = []
         self.body_key = []
+        self.body_lock_inertia = []
         self.body_shapes = {-1: []}  # mapping from body to shapes
         self.body_world = []  # world index for each body
+        self.body_color_groups: list[nparray] = []
 
         # rigid joints
         self.joint_parent = []  # index of the parent body                      (constant)
         self.joint_parents = {}  # mapping from joint to parent bodies
         self.joint_child = []  # index of the child body                       (constant)
-        self.joint_axis = []  # joint axis in child joint frame               (constant)
+        self.joint_axis = []  # joint axis in joint parent anchor frame        (constant)
         self.joint_X_p = []  # frame of joint in parent                      (constant)
         self.joint_X_c = []  # frame of child com (in child coordinates)     (constant)
         self.joint_q = []
@@ -572,8 +713,10 @@ class ModelBuilder:
 
         self.joint_q_start = []
         self.joint_qd_start = []
+        self.joint_cts_start = []
         self.joint_dof_dim = []
         self.joint_world = []  # world index for each joint
+        self.joint_articulation = []  # articulation index for each joint, -1 if not in any articulation
 
         self.articulation_start = []
         self.articulation_key = []
@@ -581,22 +724,22 @@ class ModelBuilder:
 
         self.joint_dof_count = 0
         self.joint_coord_count = 0
+        self.joint_constraint_count = 0
 
-        # current world index for entities being added directly to this builder.
+        # current world index for entities being added to this builder.
         # set to -1 to create global entities shared across all worlds.
-        # note: this value is temporarily overridden when using add_builder().
         self.current_world = -1
 
         self.up_axis: Axis = Axis.from_any(up_axis)
         self.gravity: float = gravity
 
+        # Per-world gravity vectors, populated when worlds are created via begin_world()
+        # Each entry is a tuple (gx, gy, gz) representing the gravity vector for that world
+        self.world_gravity: list[tuple[float, float, float]] = []
+
         # contacts to be generated within the given distance margin to be generated at
         # every simulation substep (can be 0 if only one PBD solver iteration is used)
         self.rigid_contact_margin = 0.1
-        # torsional friction coefficient (only considered by XPBD so far)
-        self.rigid_contact_torsional_friction = 0.5
-        # rolling friction coefficient (only considered by XPBD so far)
-        self.rigid_contact_rolling_friction = 0.001
 
         # number of rigid contact points to allocate in the model during self.finalize() per world
         # if setting is None, the number of worst-case number of contacts will be calculated in self.finalize()
@@ -614,9 +757,12 @@ class ModelBuilder:
         self.equality_constraint_polycoef = []
         self.equality_constraint_key = []
         self.equality_constraint_enabled = []
+        self.equality_constraint_world = []
 
         # Custom attributes (user-defined per-frequency arrays)
         self.custom_attributes: dict[str, ModelBuilder.CustomAttribute] = {}
+        # Incrementally maintained counts for custom string frequencies
+        self._custom_frequency_counts: dict[str, int] = {}
 
     def add_custom_attribute(self, attribute: CustomAttribute) -> None:
         """
@@ -659,11 +805,17 @@ class ModelBuilder:
                 or existing.dtype != attribute.dtype
                 or existing.assignment != attribute.assignment
                 or existing.namespace != attribute.namespace
+                or existing.references != attribute.references
             ):
                 raise ValueError(f"Custom attribute '{key}' already exists with incompatible spec")
             return
 
         self.custom_attributes[key] = attribute
+        # Initialize frequency count for string frequencies
+        if attribute.is_custom_frequency:
+            freq_key = attribute.frequency_key
+            if freq_key not in self._custom_frequency_counts:
+                self._custom_frequency_counts[freq_key] = 0
 
     def has_custom_attribute(self, key: str) -> bool:
         """Check if a custom attribute is defined."""
@@ -684,6 +836,85 @@ class ModelBuilder:
             A list of custom attributes.
         """
         return [attr for attr in self.custom_attributes.values() if attr.frequency in frequencies]
+
+    def get_custom_frequency_keys(self) -> set[str]:
+        """Return set of custom frequency keys (string frequencies) defined in this builder."""
+        return set(self._custom_frequency_counts.keys())
+
+    def add_custom_values(self, **kwargs: Any) -> dict[str, int]:
+        """Append values to custom attributes with custom string frequencies.
+
+        Each keyword argument specifies an attribute key and the value to append. Values are
+        stored in a list and appended sequentially for robust indexing. Only works with
+        attributes that have a custom string frequency (not built-in enum frequencies).
+
+        This is useful for custom entity types that aren't built into the model,
+        such as user-defined groupings or solver-specific data.
+
+        Args:
+            **kwargs: Mapping of attribute keys to values. Keys should be the full
+                attribute key (e.g., ``"mujoco:pair_geom1"`` or just ``"my_attr"`` if no namespace).
+
+        Returns:
+            Dict mapping attribute keys to the index where each value was added.
+            If all attributes had the same count before the call, all indices will be equal.
+
+        Raises:
+            AttributeError: If an attribute key is not defined.
+            TypeError: If an attribute has an enum frequency (must have custom frequency).
+
+        Example:
+            .. code-block:: python
+
+                builder.add_custom_values(
+                    **{
+                        "mujoco:pair_geom1": 0,
+                        "mujoco:pair_geom2": 1,
+                        "mujoco:pair_world": builder.current_world,
+                    }
+                )
+                # Returns: {'mujoco:pair_geom1': 0, 'mujoco:pair_geom2': 0, 'mujoco:pair_world': 0}
+        """
+        indices: dict[str, int] = {}
+        frequency_indices: dict[str, int] = {}  # Track indices assigned per frequency in this call
+
+        for key, value in kwargs.items():
+            attr = self.custom_attributes.get(key)
+            if attr is None:
+                raise AttributeError(
+                    f"Custom attribute '{key}' is not defined. Please declare it first using add_custom_attribute()."
+                )
+            if not attr.is_custom_frequency:
+                raise TypeError(
+                    f"Custom attribute '{key}' has frequency={attr.frequency}, "
+                    f"but add_custom_values() only works with custom frequency attributes."
+                )
+
+            # Ensure attr.values is initialized
+            if attr.values is None:
+                attr.values = []
+
+            freq_key = attr.frequency_key
+
+            # Determine index for this frequency (same index for all attrs with same frequency in this call)
+            if freq_key not in frequency_indices:
+                # First attribute with this frequency - use authoritative counter
+                current_count = self._custom_frequency_counts.get(freq_key, 0)
+                frequency_indices[freq_key] = current_count
+
+                # Update authoritative counter for this frequency
+                self._custom_frequency_counts[freq_key] = current_count + 1
+
+            idx = frequency_indices[freq_key]
+
+            # Ensure attr.values has length at least idx+1, padding with None as needed
+            while len(attr.values) <= idx:
+                attr.values.append(None)
+
+            # Assign value at the correct index
+            attr.values[idx] = value
+            indices[key] = idx
+        return indices
 
     def _process_custom_attributes(
         self,
@@ -866,6 +1097,54 @@ class ModelBuilder:
                             expected_frequency=ModelAttributeFrequency.JOINT_COORD,
                         )
 
+            elif custom_attr.frequency == ModelAttributeFrequency.JOINT_CONSTRAINT:
+                # Values per constraint - can be list or dict
+                cts_start = self.joint_cts_start[joint_index]
+                if joint_index + 1 < len(self.joint_cts_start):
+                    cts_end = self.joint_cts_start[joint_index + 1]
+                else:
+                    cts_end = self.joint_constraint_count
+
+                cts_count = cts_end - cts_start
+
+                # Check if value is a dict (mapping cts index to value)
+                if isinstance(value, dict):
+                    # Dict format: only specified cts indices have values, rest use defaults
+                    for cts_offset, cts_value in value.items():
+                        if not isinstance(cts_offset, int):
+                            raise TypeError(
+                                f"JOINT_CONSTRAINT attribute '{attr_key}' dict keys must be integers (constraint indices), got {type(cts_offset)}"
+                            )
+                        if cts_offset < 0 or cts_offset >= cts_count:
+                            raise ValueError(
+                                f"JOINT_CONSTRAINT attribute '{attr_key}' has invalid constraint index {cts_offset} (joint has {cts_count} constraints)"
+                            )
+                        single_attr = {attr_key: cts_value}
+                        self._process_custom_attributes(
+                            entity_index=cts_start + cts_offset,
+                            custom_attrs=single_attr,
+                            expected_frequency=ModelAttributeFrequency.JOINT_CONSTRAINT,
+                        )
+                else:
+                    # List format or single value for single-constraint joints
+                    value_sanitized = value
+                    if not isinstance(value_sanitized, (list, tuple)) and cts_count == 1:
+                        value_sanitized = [value_sanitized]
+
+                    if len(value_sanitized) != cts_count:
+                        raise ValueError(
+                            f"JOINT_CONSTRAINT attribute '{attr_key}' has {len(value_sanitized)} values but joint has {cts_count} constraints"
+                        )
+
+                    # Apply each value to its corresponding constraint
+                    for i, cts_value in enumerate(value_sanitized):
+                        single_attr = {attr_key: cts_value}
+                        self._process_custom_attributes(
+                            entity_index=cts_start + i,
+                            custom_attrs=single_attr,
+                            expected_frequency=ModelAttributeFrequency.JOINT_CONSTRAINT,
+                        )
+
             else:
                 raise ValueError(
                     f"Custom attribute '{attr_key}' has unsupported frequency {custom_attr.frequency} for joints"
@@ -1010,24 +1289,103 @@ class ModelBuilder:
         xform = wp.transform_identity()
         for i in range(num_worlds):
             xform[:3] = offsets[i]
-            self.add_builder(builder, xform=xform)
+            self.add_world(builder, xform=xform)
 
-    def add_articulation(self, key: str | None = None, custom_attributes: dict[str, Any] | None = None):
+    def add_articulation(
+        self, joints: list[int], key: str | None = None, custom_attributes: dict[str, Any] | None = None
+    ):
         """
-        Adds an articulation to the model.
-        An articulation is a set of contiguous joints from ``articulation_start[i]`` to ``articulation_start[i+1]``.
+        Adds an articulation to the model from a list of joint indices.
+
+        The articulation is a set of joints that must be contiguous and monotonically increasing.
         Some functions, such as forward kinematics :func:`newton.eval_fk`, are parallelized over articulations.
-        Articulations are automatically 'closed' when calling :meth:`~newton.ModelBuilder.finalize`.
 
         Args:
+            joints: List of joint indices to include in the articulation. Must be contiguous and monotonic.
             key: The key of the articulation. If None, a default key will be created.
             custom_attributes: Dictionary of custom attribute values for ARTICULATION frequency attributes.
+
+        Raises:
+            ValueError: If joints are not contiguous, not monotonic, or belong to different worlds.
+
+        Example:
+            .. code-block:: python
+
+                link1 = builder.add_link(...)
+                link2 = builder.add_link(...)
+                link3 = builder.add_link(...)
+
+                joint1 = builder.add_joint_revolute(parent=-1, child=link1)
+                joint2 = builder.add_joint_revolute(parent=link1, child=link2)
+                joint3 = builder.add_joint_revolute(parent=link2, child=link3)
+
+                # Create articulation from the joints
+                builder.add_articulation([joint1, joint2, joint3])
         """
-        # local index since self.articulation_count will change after appending the articulation
+        if not joints:
+            raise ValueError("Cannot create an articulation with no joints")
+
+        # Sort joints to ensure we can validate them properly
+        sorted_joints = sorted(joints)
+
+        # Validate joints are monotonically increasing (no duplicates)
+        if sorted_joints != joints:
+            raise ValueError(
+                f"Joints must be provided in monotonically increasing order. Got {joints}, expected {sorted_joints}"
+            )
+
+        # Validate joints are contiguous
+        for i in range(1, len(sorted_joints)):
+            if sorted_joints[i] != sorted_joints[i - 1] + 1:
+                raise ValueError(
+                    f"Joints must be contiguous. Got indices {sorted_joints}, but there is a gap between "
+                    f"{sorted_joints[i - 1]} and {sorted_joints[i]}. Create all joints for an articulation "
+                    f"before creating joints for another articulation."
+                )
+
+        # Validate all joints exist and don't already belong to an articulation
+        for joint_idx in joints:
+            if joint_idx < 0 or joint_idx >= len(self.joint_type):
+                raise ValueError(
+                    f"Joint index {joint_idx} is out of range. Valid range is 0 to {len(self.joint_type) - 1}"
+                )
+            if self.joint_articulation[joint_idx] >= 0:
+                existing_art = self.joint_articulation[joint_idx]
+                raise ValueError(
+                    f"Joint {joint_idx} ('{self.joint_key[joint_idx]}') already belongs to articulation {existing_art} "
+                    f"('{self.articulation_key[existing_art]}'). Each joint can only belong to one articulation."
+                )
+
+        # Validate all joints belong to the same world (current world)
+        for joint_idx in joints:
+            if joint_idx < len(self.joint_world) and self.joint_world[joint_idx] != self.current_world:
+                raise ValueError(
+                    f"Joint {joint_idx} belongs to world {self.joint_world[joint_idx]}, but current world is "
+                    f"{self.current_world}. All joints in an articulation must belong to the same world."
+                )
+
+        # Basic tree structure validation (check for cycles, single parent)
+        # Build a simple tree structure check - each child should have only one parent in this articulation
+        child_to_parent = {}
+        for joint_idx in joints:
+            child = self.joint_child[joint_idx]
+            parent = self.joint_parent[joint_idx]
+            if child in child_to_parent and child_to_parent[child] != parent:
+                raise ValueError(
+                    f"Body {child} has multiple parents in this articulation: {child_to_parent[child]} and {parent}. "
+                    f"This creates an invalid tree structure. Loop-closing joints must not be part of an articulation."
+                )
+            child_to_parent[child] = parent
+
+        # Store the articulation using the first joint's index as the start
         articulation_idx = self.articulation_count
-        self.articulation_start.append(self.joint_count)
+        self.articulation_start.append(sorted_joints[0])
         self.articulation_key.append(key or f"articulation_{articulation_idx}")
         self.articulation_world.append(self.current_world)
+
+        # Mark all joints as belonging to this articulation
+        for joint_idx in joints:
+            self.joint_articulation[joint_idx] = articulation_idx
 
         # Process custom attributes for this articulation
         if custom_attributes:
@@ -1041,6 +1399,7 @@ class ModelBuilder:
     def add_urdf(
         self,
         source: str,
+        *,
         xform: Transform | None = None,
         floating: bool = False,
         base_joint: dict | str | None = None,
@@ -1085,27 +1444,28 @@ class ModelBuilder:
         return parse_urdf(
             self,
             source,
-            xform,
-            floating,
-            base_joint,
-            scale,
-            hide_visuals,
-            parse_visuals_as_colliders,
-            up_axis,
-            force_show_colliders,
-            enable_self_collisions,
-            ignore_inertial_definitions,
-            ensure_nonstatic_links,
-            static_link_mass,
-            joint_ordering,
-            bodies_follow_joint_ordering,
-            collapse_fixed_joints,
-            mesh_maxhullvert,
+            xform=xform,
+            floating=floating,
+            base_joint=base_joint,
+            scale=scale,
+            hide_visuals=hide_visuals,
+            parse_visuals_as_colliders=parse_visuals_as_colliders,
+            up_axis=up_axis,
+            force_show_colliders=force_show_colliders,
+            enable_self_collisions=enable_self_collisions,
+            ignore_inertial_definitions=ignore_inertial_definitions,
+            ensure_nonstatic_links=ensure_nonstatic_links,
+            static_link_mass=static_link_mass,
+            joint_ordering=joint_ordering,
+            bodies_follow_joint_ordering=bodies_follow_joint_ordering,
+            collapse_fixed_joints=collapse_fixed_joints,
+            mesh_maxhullvert=mesh_maxhullvert,
         )
 
     def add_usd(
         self,
         source,
+        *,
         xform: Transform | None = None,
         only_load_enabled_rigid_bodies: bool = False,
         only_load_enabled_joints: bool = True,
@@ -1126,8 +1486,7 @@ class ModelBuilder:
         mesh_maxhullvert: int = MESH_MAXHULLVERT,
         schema_resolvers: list[SchemaResolver] | None = None,
     ) -> dict[str, Any]:
-        """
-        Parses a Universal Scene Description (USD) stage containing UsdPhysics schema definitions for rigid-body articulations and adds the bodies, shapes and joints to the given ModelBuilder.
+        """Parses a Universal Scene Description (USD) stage containing UsdPhysics schema definitions for rigid-body articulations and adds the bodies, shapes and joints to the given ModelBuilder.
 
         The USD description has to be either a path (file name or URL), or an existing USD stage instance that implements the `Stage <https://openusd.org/dev/api/class_usd_stage.html>`_ interface.
 
@@ -1141,7 +1500,7 @@ class ModelBuilder:
             joint_drive_gains_scaling (float): The default scaling of the PD control gains (stiffness and damping), if not set in the PhysicsScene with as "newton:joint_drive_gains_scaling".
             verbose (bool): If True, print additional information about the parsed USD file. Default is False.
             ignore_paths (List[str]): A list of regular expressions matching prim paths to ignore.
-            cloned_world (str): The prim path of a world which is cloned within this USD file. Siblings of this world prim will not be parsed but instead be replicated via `ModelBuilder.add_builder(builder, xform)` to speed up the loading of many instantiated worlds.
+            cloned_world (str): The prim path of a world which is cloned within this USD file. Siblings of this world prim will not be parsed but instead be replicated via `ModelBuilder.add_world(builder, xform)` to speed up the loading of many instantiated worlds.
             collapse_fixed_joints (bool): If True, fixed joints are removed and the respective bodies are merged. Only considered if not set on the PhysicsScene as "newton:collapse_fixed_joints".
             enable_self_collisions (bool): Determines the default behavior of whether self-collisions are enabled for all shapes within an articulation. If an articulation has the attribute ``physxArticulation:enabledSelfCollisions`` defined, this attribute takes precedence.
             apply_up_axis_from_stage (bool): If True, the up axis of the stage will be used to set :attr:`newton.ModelBuilder.up_axis`. Otherwise, the stage will be rotated such that its up axis aligns with the builder's up axis. Default is False.
@@ -1152,8 +1511,8 @@ class ModelBuilder:
             load_sites (bool): If True, sites (prims with MjcSiteAPI) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
             load_visual_shapes (bool): If True, non-physics visual geometry is loaded. If False, visual-only shapes are ignored (sites are still controlled by ``load_sites``). Default is True.
             hide_collision_shapes (bool): If True, collision shapes are hidden. Default is False.
-            mesh_maxhullvert (int): Maximum vertices for convex hull approximation of meshes.
-            schema_resolvers (list[SchemaResolver]): Resolver instances in priority order. Default is no schema resolution.
+            mesh_maxhullvert (int): Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
+            schema_resolvers (list[SchemaResolver]): Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
                 These include namespaced attributes such as ``newton:*``, ``physx*``
                 (e.g., ``physxScene:*``, ``physxRigidBody:*``, ``physxSDFMeshCollision:*``), and ``mjc:*`` that
@@ -1170,66 +1529,69 @@ class ModelBuilder:
             .. list-table::
                 :widths: 25 75
 
-                * - "fps"
+                * - ``"fps"``
                   - USD stage frames per second
-                * - "duration"
+                * - ``"duration"``
                   - Difference between end time code and start time code of the USD stage
-                * - "up_axis"
+                * - ``"up_axis"``
                   - :class:`Axis` representing the stage's up axis ("X", "Y", or "Z")
-                * - "path_shape_map"
-                  - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`ModelBuilder`
-                * - "path_body_map"
-                  - Mapping from prim path (str) of a rigid body prim (e.g. that implements the PhysicsRigidBodyAPI) to the respective body index in :class:`ModelBuilder`
-                * - "path_shape_scale"
+                * - ``"path_body_map"``
+                  - Mapping from prim path (str) of a rigid body prim (e.g. that implements the PhysicsRigidBodyAPI) to the respective body index in :class:`~newton.ModelBuilder`
+                * - ``"path_joint_map"``
+                  - Mapping from prim path (str) of a joint prim (e.g. that implements the PhysicsJointAPI) to the respective joint index in :class:`~newton.ModelBuilder`
+                * - ``"path_shape_map"``
+                  - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`~newton.ModelBuilder`
+                * - ``"path_shape_scale"``
                   - Mapping from prim path (str) of the UsdGeom to its respective 3D world scale
-                * - "mass_unit"
+                * - ``"mass_unit"``
                   - The stage's Kilograms Per Unit (KGPU) definition (1.0 by default)
-                * - "linear_unit"
+                * - ``"linear_unit"``
                   - The stage's Meters Per Unit (MPU) definition (1.0 by default)
-                * - "scene_attributes"
+                * - ``"scene_attributes"``
                   - Dictionary of all attributes applied to the PhysicsScene prim
-                * - "collapse_results"
-                  - Dictionary returned by :meth:`newton.ModelBuilder.collapse_fixed_joints` if `collapse_fixed_joints` is True, otherwise None.
-                * - "physics_dt"
+                * - ``"collapse_results"``
+                  - Dictionary returned by :meth:`newton.ModelBuilder.collapse_fixed_joints` if ``collapse_fixed_joints`` is True, otherwise None.
+                * - ``"physics_dt"``
                   - The resolved physics scene time step (float or None)
-                * - "schema_attrs"
+                * - ``"schema_attrs"``
                   - Dictionary of collected per-prim schema attributes (dict)
-                * - "max_solver_iterations"
+                * - ``"max_solver_iterations"``
                   - The resolved maximum solver iterations (int or None)
-                * - "path_body_relative_transform"
-                  - Mapping from prim path to relative transform for bodies merged via `collapse_fixed_joints`
-                * - "path_original_body_map"
-                  - Mapping from prim path to original body index before `collapse_fixed_joints`
+                * - ``"path_body_relative_transform"``
+                  - Mapping from prim path to relative transform for bodies merged via ``collapse_fixed_joints``
+                * - ``"path_original_body_map"``
+                  - Mapping from prim path to original body index before ``collapse_fixed_joints``
         """
         from ..utils.import_usd import parse_usd  # noqa: PLC0415
 
         return parse_usd(
             self,
             source,
-            xform,
-            only_load_enabled_rigid_bodies,
-            only_load_enabled_joints,
-            joint_drive_gains_scaling,
-            verbose,
-            ignore_paths,
-            cloned_world,
-            collapse_fixed_joints,
-            enable_self_collisions,
-            apply_up_axis_from_stage,
-            root_path,
-            joint_ordering,
-            bodies_follow_joint_ordering,
-            skip_mesh_approximation,
-            load_sites,
-            load_visual_shapes,
-            hide_collision_shapes,
-            mesh_maxhullvert,
-            schema_resolvers,
+            xform=xform,
+            only_load_enabled_rigid_bodies=only_load_enabled_rigid_bodies,
+            only_load_enabled_joints=only_load_enabled_joints,
+            joint_drive_gains_scaling=joint_drive_gains_scaling,
+            verbose=verbose,
+            ignore_paths=ignore_paths,
+            cloned_world=cloned_world,
+            collapse_fixed_joints=collapse_fixed_joints,
+            enable_self_collisions=enable_self_collisions,
+            apply_up_axis_from_stage=apply_up_axis_from_stage,
+            root_path=root_path,
+            joint_ordering=joint_ordering,
+            bodies_follow_joint_ordering=bodies_follow_joint_ordering,
+            skip_mesh_approximation=skip_mesh_approximation,
+            load_sites=load_sites,
+            load_visual_shapes=load_visual_shapes,
+            hide_collision_shapes=hide_collision_shapes,
+            mesh_maxhullvert=mesh_maxhullvert,
+            schema_resolvers=schema_resolvers,
         )
 
     def add_mjcf(
         self,
         source: str,
+        *,
         xform: Transform | None = None,
         floating: bool | None = None,
         base_joint: dict | str | None = None,
@@ -1254,10 +1616,12 @@ class ModelBuilder:
         collapse_fixed_joints: bool = False,
         verbose: bool = False,
         skip_equality_constraints: bool = False,
+        convert_3d_hinge_to_ball_joints: bool = False,
         mesh_maxhullvert: int = MESH_MAXHULLVERT,
     ):
         """
         Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
+        MuJoCo-specific custom attributes are registered on the builder automatically.
 
         Args:
             source (str): The filename of the MuJoCo file to parse, or the MJCF XML string content.
@@ -1285,39 +1649,171 @@ class ModelBuilder:
             collapse_fixed_joints (bool): If True, fixed joints are removed and the respective bodies are merged.
             verbose (bool): If True, print additional information about parsing the MJCF.
             skip_equality_constraints (bool): Whether <equality> tags should be parsed. If True, equality constraints are ignored.
+            convert_3d_hinge_to_ball_joints (bool): If True, series of three hinge joints are converted to a single ball joint. Default is False.
             mesh_maxhullvert (int): Maximum vertices for convex hull approximation of meshes.
         """
+        from ..solvers.mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 
+        SolverMuJoCo.register_custom_attributes(self)
         return parse_mjcf(
             self,
             source,
-            xform,
-            floating,
-            base_joint,
-            armature_scale,
-            scale,
-            hide_visuals,
-            parse_visuals_as_colliders,
-            parse_meshes,
-            parse_sites,
-            parse_visuals,
-            up_axis,
-            ignore_names,
-            ignore_classes,
-            visual_classes,
-            collider_classes,
-            no_class_as_colliders,
-            force_show_colliders,
-            enable_self_collisions,
-            ignore_inertial_definitions,
-            ensure_nonstatic_links,
-            static_link_mass,
-            collapse_fixed_joints,
-            verbose,
-            skip_equality_constraints,
-            mesh_maxhullvert,
+            xform=xform,
+            floating=floating,
+            base_joint=base_joint,
+            armature_scale=armature_scale,
+            scale=scale,
+            hide_visuals=hide_visuals,
+            parse_visuals_as_colliders=parse_visuals_as_colliders,
+            parse_meshes=parse_meshes,
+            parse_sites=parse_sites,
+            parse_visuals=parse_visuals,
+            up_axis=up_axis,
+            ignore_names=ignore_names,
+            ignore_classes=ignore_classes,
+            visual_classes=visual_classes,
+            collider_classes=collider_classes,
+            no_class_as_colliders=no_class_as_colliders,
+            force_show_colliders=force_show_colliders,
+            enable_self_collisions=enable_self_collisions,
+            ignore_inertial_definitions=ignore_inertial_definitions,
+            ensure_nonstatic_links=ensure_nonstatic_links,
+            static_link_mass=static_link_mass,
+            collapse_fixed_joints=collapse_fixed_joints,
+            verbose=verbose,
+            skip_equality_constraints=skip_equality_constraints,
+            convert_3d_hinge_to_ball_joints=convert_3d_hinge_to_ball_joints,
+            mesh_maxhullvert=mesh_maxhullvert,
         )
+
+    # endregion
+
+    # region World management methods
+
+    def begin_world(
+        self,
+        key: str | None = None,
+        attributes: dict[str, Any] | None = None,
+        gravity: Vec3 | None = None,
+    ):
+        """Begin a new world context for adding entities.
+
+        This method starts a new world scope where all subsequently added entities
+        (bodies, shapes, joints, particles, etc.) will be assigned to this world.
+        Use :meth:`end_world` to close the world context and return to the global scope.
+
+        **Important:** Worlds cannot be nested. You must call :meth:`end_world` before
+        calling :meth:`begin_world` again.
+
+        Args:
+            key (str | None): Optional unique identifier for this world. If None,
+                a default key "world_{index}" will be generated.
+            attributes (dict[str, Any] | None): Optional custom attributes to associate
+                with this world for later use.
+            gravity (Vec3 | None): Optional gravity vector for this world. If None,
+                the world will use the builder's default gravity (computed from
+                ``self.gravity`` and ``self.up_vector``).
+
+        Raises:
+            RuntimeError: If called when already inside a world context (current_world != -1).
+
+        Example::
+
+            builder = ModelBuilder()
+
+            # Add global ground plane
+            builder.add_ground_plane()  # Added to world -1 (global)
+
+            # Create world 0 with default gravity
+            builder.begin_world(key="robot_0")
+            builder.add_body(...)  # Added to world 0
+            builder.add_shape_box(...)  # Added to world 0
+            builder.end_world()
+
+            # Create world 1 with custom zero gravity
+            builder.begin_world(key="robot_1", gravity=(0.0, 0.0, 0.0))
+            builder.add_body(...)  # Added to world 1
+            builder.add_shape_box(...)  # Added to world 1
+            builder.end_world()
+        """
+        if self.current_world != -1:
+            raise RuntimeError(
+                f"Cannot begin a new world: already in world context (current_world={self.current_world}). "
+                "Call end_world() first to close the current world context."
+            )
+
+        # Set the current world to the next available world index
+        self.current_world = self.num_worlds
+        self.num_worlds += 1
+
+        # Store world metadata if needed (for future use)
+        # Note: We might want to add world_key and world_attributes lists in __init__ if needed
+        # For now, we just track the world index
+
+        # Initialize this world's gravity
+        if gravity is not None:
+            self.world_gravity.append(tuple(gravity))
+        else:
+            self.world_gravity.append(tuple(g * self.gravity for g in self.up_vector))
+
+    def end_world(self):
+        """End the current world context and return to global scope.
+
+        After calling this method, subsequently added entities will be assigned
+        to the global world (-1) until :meth:`begin_world` is called again.
+
+        Raises:
+            RuntimeError: If called when not in a world context (current_world == -1).
+
+        Example::
+
+            builder = ModelBuilder()
+            builder.begin_world()
+            builder.add_body(...)  # Added to current world
+            builder.end_world()  # Return to global scope
+            builder.add_ground_plane()  # Added to world -1 (global)
+        """
+        if self.current_world == -1:
+            raise RuntimeError("Cannot end world: not currently in a world context (current_world is already -1).")
+
+        # Reset to global world
+        self.current_world = -1
+
+    def add_world(self, builder: ModelBuilder, xform: Transform | None = None):
+        """Add a builder as a new world.
+
+        This is a convenience method that combines :meth:`begin_world`,
+        :meth:`add_builder`, and :meth:`end_world` into a single call.
+        It's the recommended way to add homogeneous worlds (multiple instances
+        of the same scene/robot).
+
+        Args:
+            builder (ModelBuilder): The builder containing entities to add as a new world.
+            xform (Transform | None): Optional transform to apply to all root bodies
+                in the builder. Useful for spacing out worlds visually.
+
+        Raises:
+            RuntimeError: If called when already in a world context (via begin_world).
+
+        Example::
+
+            # Create a robot blueprint
+            robot = ModelBuilder()
+            robot.add_body(...)
+            robot.add_shape_box(...)
+
+            # Create main scene with multiple robot instances
+            scene = ModelBuilder()
+            scene.add_ground_plane()  # Global ground plane
+
+            # Add multiple robot worlds
+            for i in range(3):
+                scene.add_world(robot)  # Each robot is a separate world
+        """
+        self.begin_world()
+        self.add_builder(builder, xform=xform)
+        self.end_world()
 
     # endregion
 
@@ -1325,67 +1821,47 @@ class ModelBuilder:
         self,
         builder: ModelBuilder,
         xform: Transform | None = None,
-        update_num_world_count: bool = True,
-        world: int | None = None,
     ):
-        """Copies the data from `builder`, another `ModelBuilder` to this `ModelBuilder`.
+        """Copies the data from another `ModelBuilder` into this `ModelBuilder`.
 
-        **World Grouping Behavior:**
-        When adding a builder, ALL entities from the source builder will be assigned to the same
-        world, overriding any world assignments that existed in the source builder.
-        This ensures that all entities from a sub-builder are grouped together as a single world.
-
-        Worlds automatically handle collision filtering between different worlds:
-        - Entities from different worlds (except -1) do not collide with each other
-        - Global entities (index -1) collide with all worlds
-        - Collision groups from the source builder are preserved as-is for fine-grained collision control within each world
-
-        To create global entities that are shared across all worlds, set the main builder's
-        `current_world` to -1 before adding entities directly (not via add_builder).
+        All entities from the source builder are added to this builder's current world context
+        (the value of `self.current_world`). Any world assignments that existed in the source
+        builder are overwritten - all entities will be assigned to the current world.
 
         Example::
 
             main_builder = ModelBuilder()
-            # Create global ground plane
-            main_builder.current_world = -1
-            main_builder.add_ground_plane()
+            sub_builder = ModelBuilder()
+            sub_builder.add_body(...)
+            sub_builder.add_shape_box(...)
 
-            # Create robot builder
-            robot_builder = ModelBuilder()
-            robot_builder.add_body(...)  # These world assignments will be overridden
+            # Adds all entities from sub_builder to main_builder's current world (-1 by default)
+            main_builder.add_builder(sub_builder)
 
-            # Add multiple robot instances
-            main_builder.add_builder(robot_builder, world=0)  # All entities -> world 0
-            main_builder.add_builder(robot_builder, world=1)  # All entities -> world 1
+            # With transform
+            main_builder.add_builder(sub_builder, xform=wp.transform((1, 0, 0)))
 
         Args:
-            builder (ModelBuilder): a model builder to add model data from.
-            xform (Transform): offset transform applied to root bodies.
-            update_num_world_count (bool): if True, the number of worlds is updated appropriately.
-                For non-global entities (world >= 0), this either increments num_worlds (when world is None)
-                or ensures num_worlds is at least world+1. Global entities (world=-1) do not affect num_worlds.
-            world (int | None): world index to assign to ALL entities from this builder.
-                If None, uses the current world count as the index. Use -1 for global entities.
-                Note: world=-1 does not increase num_worlds even when update_num_world_count=True.
+            builder (ModelBuilder): The model builder to copy data from.
+            xform (Transform): Optional offset transform applied to root bodies.
         """
 
         if builder.up_axis != self.up_axis:
             raise ValueError("Cannot add a builder with a different up axis.")
 
-        # Set the world index for entities being added
-        if world is None:
-            # Use the current world count as the index if not specified
-            group_idx = self.num_worlds if update_num_world_count else self.current_world
-        else:
-            group_idx = world
+        # Copy gravity from source builder
+        if self.current_world >= 0 and self.current_world < len(self.world_gravity):
+            # We're in a world context, update this world's gravity vector
+            self.world_gravity[self.current_world] = tuple(g * builder.gravity for g in builder.up_vector)
+        elif self.current_world < 0:
+            # No world context (add_builder called directly), copy scalar gravity
+            self.gravity = builder.gravity
 
-        # Save the previous world
-        prev_world = self.current_world
-        self.current_world = group_idx
+        self._requested_state_attributes.update(builder._requested_state_attributes)
 
         # explicitly resolve the transform multiplication function to avoid
         # repeatedly resolving builtin overloads during shape transformation
-        transform_mul_cfunc = wp.context.runtime.core.wp_builtin_mul_transformf_transformf
+        transform_mul_cfunc = wp._src.context.runtime.core.wp_builtin_mul_transformf_transformf
 
         # dispatches two transform multiplies to the native implementation
         def transform_mul(a, b):
@@ -1400,6 +1876,7 @@ class ModelBuilder:
         start_joint_dof_idx = self.joint_dof_count
         start_joint_coord_idx = self.joint_coord_count
         start_articulation_idx = self.articulation_count
+        start_equality_constraint_idx = len(self.equality_constraint_type)
 
         if builder.particle_count:
             self.particle_max_velocity = builder.particle_max_velocity
@@ -1472,6 +1949,7 @@ class ModelBuilder:
 
             self.joint_q_start.extend([c + self.joint_coord_count for c in builder.joint_q_start])
             self.joint_qd_start.extend([c + self.joint_dof_count for c in builder.joint_qd_start])
+            self.joint_cts_start.extend([c + self.joint_constraint_count for c in builder.joint_cts_start])
 
         if xform is not None:
             for i in range(builder.body_count):
@@ -1508,11 +1986,41 @@ class ModelBuilder:
         if builder.joint_count > 0:
             s = [self.current_world] * builder.joint_count
             self.joint_world.extend(s)
+            # Offset articulation indices for joints (-1 stays -1)
+            self.joint_articulation.extend(
+                [a + start_articulation_idx if a >= 0 else -1 for a in builder.joint_articulation]
+            )
 
         # For articulations
         if builder.articulation_count > 0:
             articulation_groups = [self.current_world] * builder.articulation_count
             self.articulation_world.extend(articulation_groups)
+
+        # For equality constraints
+        if len(builder.equality_constraint_type) > 0:
+            constraint_worlds = [self.current_world] * len(builder.equality_constraint_type)
+            self.equality_constraint_world.extend(constraint_worlds)
+
+            # Remap body and joint indices in equality constraints
+            self.equality_constraint_type.extend(builder.equality_constraint_type)
+            self.equality_constraint_body1.extend(
+                [b + start_body_idx if b != -1 else -1 for b in builder.equality_constraint_body1]
+            )
+            self.equality_constraint_body2.extend(
+                [b + start_body_idx if b != -1 else -1 for b in builder.equality_constraint_body2]
+            )
+            self.equality_constraint_anchor.extend(builder.equality_constraint_anchor)
+            self.equality_constraint_torquescale.extend(builder.equality_constraint_torquescale)
+            self.equality_constraint_relpose.extend(builder.equality_constraint_relpose)
+            self.equality_constraint_joint1.extend(
+                [j + start_joint_idx if j != -1 else -1 for j in builder.equality_constraint_joint1]
+            )
+            self.equality_constraint_joint2.extend(
+                [j + start_joint_idx if j != -1 else -1 for j in builder.equality_constraint_joint2]
+            )
+            self.equality_constraint_polycoef.extend(builder.equality_constraint_polycoef)
+            self.equality_constraint_key.extend(builder.equality_constraint_key)
+            self.equality_constraint_enabled.extend(builder.equality_constraint_enabled)
 
         more_builder_attrs = [
             "articulation_key",
@@ -1521,6 +2029,7 @@ class ModelBuilder:
             "body_inv_inertia",
             "body_inv_mass",
             "body_com",
+            "body_lock_inertia",
             "body_qd",
             "body_key",
             "joint_type",
@@ -1556,8 +2065,14 @@ class ModelBuilder:
             "shape_material_ka",
             "shape_material_mu",
             "shape_material_restitution",
+            "shape_material_torsional_friction",
+            "shape_material_rolling_friction",
+            "shape_material_k_hydro",
             "shape_collision_radius",
             "shape_contact_margin",
+            "shape_sdf_narrow_band_range",
+            "shape_sdf_max_resolution",
+            "shape_sdf_target_voxel_size",
             "particle_qd",
             "particle_mass",
             "particle_radius",
@@ -1576,17 +2091,6 @@ class ModelBuilder:
             "tet_poses",
             "tet_activations",
             "tet_materials",
-            "equality_constraint_type",
-            "equality_constraint_body1",
-            "equality_constraint_body2",
-            "equality_constraint_anchor",
-            "equality_constraint_torquescale",
-            "equality_constraint_relpose",
-            "equality_constraint_joint1",
-            "equality_constraint_joint2",
-            "equality_constraint_polycoef",
-            "equality_constraint_key",
-            "equality_constraint_enabled",
         ]
 
         for attr in more_builder_attrs:
@@ -1596,32 +2100,89 @@ class ModelBuilder:
         self.joint_coord_count += builder.joint_coord_count
 
         # Merge custom attributes from the sub-builder
+        # Shared offset map for both frequency and references
+        # Note: "world" is NOT included here - WORLD frequency is handled specially
+        entity_offsets = {
+            "body": start_body_idx,
+            "shape": start_shape_idx,
+            "joint": start_joint_idx,
+            "joint_dof": start_joint_dof_idx,
+            "joint_coord": start_joint_coord_idx,
+            "articulation": start_articulation_idx,
+            "equality_constraint": start_equality_constraint_idx,
+        }
+
+        # Snapshot custom frequency counts BEFORE iteration (they get updated during merge)
+        custom_frequency_offsets = dict(self._custom_frequency_counts)
+
+        def get_offset(entity_or_key: str | None) -> int:
+            """Get offset for an entity type or custom frequency."""
+            if entity_or_key is None:
+                return 0
+            if entity_or_key in entity_offsets:
+                return entity_offsets[entity_or_key]
+            if entity_or_key in custom_frequency_offsets:
+                return custom_frequency_offsets[entity_or_key]
+            if entity_or_key in builder._custom_frequency_counts:
+                return 0
+            raise ValueError(
+                f"Unknown references value '{entity_or_key}'. "
+                f"Valid values are: {list(entity_offsets.keys())} or custom frequencies."
+            )
+
         for full_key, attr in builder.custom_attributes.items():
-            # Determine the offset based on frequency
-            if attr.frequency == ModelAttributeFrequency.ONCE:
-                offset = 0
-            elif attr.frequency == ModelAttributeFrequency.BODY:
-                offset = start_body_idx
-            elif attr.frequency == ModelAttributeFrequency.SHAPE:
-                offset = start_shape_idx
-            elif attr.frequency == ModelAttributeFrequency.JOINT:
-                offset = start_joint_idx
-            elif attr.frequency == ModelAttributeFrequency.JOINT_DOF:
-                offset = start_joint_dof_idx
-            elif attr.frequency == ModelAttributeFrequency.JOINT_COORD:
-                offset = start_joint_coord_idx
-            elif attr.frequency == ModelAttributeFrequency.ARTICULATION:
-                offset = start_articulation_idx
+            # Index offset based on frequency
+            freq_key = attr.frequency_key
+            if isinstance(freq_key, str):
+                # Custom frequency: offset by pre-merge count
+                index_offset = custom_frequency_offsets.get(freq_key, 0)
+            elif attr.frequency == ModelAttributeFrequency.ONCE:
+                index_offset = 0
+            elif attr.frequency == ModelAttributeFrequency.WORLD:
+                # WORLD frequency: indices are keyed by world index, not by offset
+                # When called via add_world(), current_world is the world being added
+                index_offset = 0 if self.current_world == -1 else self.current_world
             else:
-                continue
+                index_offset = get_offset(attr.frequency.name.lower())
+
+            # Value transformation based on references
+            use_current_world = attr.references == "world"
+            value_offset = 0 if use_current_world else get_offset(attr.references)
+
+            def transform_value(v, offset=value_offset, replace_with_world=use_current_world):
+                if replace_with_world:
+                    return self.current_world
+                if offset == 0:
+                    return v
+                # Handle integers, preserving negative sentinels (e.g., -1 means "invalid")
+                if isinstance(v, int):
+                    return v + offset if v >= 0 else v
+                # Handle list/tuple explicitly, preserving negative sentinels in elements
+                if isinstance(v, (list, tuple)):
+                    transformed = [x + offset if isinstance(x, int) and x >= 0 else x for x in v]
+                    return type(v)(transformed)
+                # For other types (numpy, warp, etc.), try arithmetic offset
+                try:
+                    return v + offset
+                except TypeError:
+                    return v
 
             # Declare the attribute if it doesn't exist in the main builder
             merged = self.custom_attributes.get(full_key)
             if merged is None:
-                self.custom_attributes[full_key] = replace(
-                    attr,
-                    values={offset + idx: value for idx, value in attr.values.items()} if attr.values else None,
-                )
+                if attr.values:
+                    if isinstance(freq_key, str):
+                        # String frequency: copy list as-is (no offset for sequential data)
+                        mapped_values = [transform_value(value) for value in attr.values]
+                    else:
+                        # Enum frequency: remap dict indices with offset
+                        mapped_values = {
+                            index_offset + idx: transform_value(value) for idx, value in attr.values.items()
+                        }
+                else:
+                    # Initialize empty container based on frequency type
+                    mapped_values = [] if isinstance(freq_key, str) else {}
+                self.custom_attributes[full_key] = replace(attr, values=mapped_values)
                 continue
 
             # Prevent silent divergence if defaults differ
@@ -1645,23 +2206,48 @@ class ModelBuilder:
 
             # Remap indices and copy values
             if merged.values is None:
-                merged.values = {}
-            merged.values.update({offset + idx: value for idx, value in attr.values.items()})
+                merged.values = [] if isinstance(freq_key, str) else {}
 
-        if update_num_world_count:
-            # Globals do not contribute to the world count
-            if group_idx >= 0:
-                # If an explicit world is provided, ensure num_worlds >= group_idx+1.
-                # Otherwise, auto-increment for the next world.
-                if world is None:
-                    self.num_worlds += 1
+            if isinstance(freq_key, str):
+                # String frequency: extend list with transformed values
+                new_values = [transform_value(value) for value in attr.values]
+                merged.values.extend(new_values)
+            else:
+                # Enum frequency: update dict with remapped indices
+                new_indices = {index_offset + idx: transform_value(value) for idx, value in attr.values.items()}
+                merged.values.update(new_indices)
+
+        # Update custom frequency counts once per unique frequency (not per attribute)
+        for freq_key, builder_count in builder._custom_frequency_counts.items():
+            offset = custom_frequency_offsets.get(freq_key, 0)
+            self._custom_frequency_counts[freq_key] = offset + builder_count
+
+    @staticmethod
+    def _coerce_mat33(value: Any) -> wp.mat33:
+        """Coerce a mat33-like value into a wp.mat33 without triggering Warp row-vector constructor warnings."""
+        if wp.types.type_is_matrix(type(value)):
+            return value
+
+        if isinstance(value, (list, tuple)) and len(value) == 3:
+            rows = []
+            is_rows = True
+            for r in value:
+                if wp.types.type_is_vector(type(r)):
+                    rows.append(wp.vec3(*r))
+                elif isinstance(r, (list, tuple, np.ndarray)) and len(r) == 3:
+                    rows.append(wp.vec3(*r))
                 else:
-                    self.num_worlds = max(self.num_worlds, group_idx + 1)
+                    is_rows = False
+                    break
+            if is_rows:
+                return wp.matrix_from_rows(*rows)
 
-        # Restore the previous world
-        self.current_world = prev_world
+        if isinstance(value, np.ndarray) and value.shape == (3, 3):
+            return wp.mat33(*value.reshape(-1).tolist())
 
-    def add_body(
+        return wp.mat33(*value)
+
+    def add_link(
         self,
         xform: Transform | None = None,
         armature: float | None = None,
@@ -1670,8 +2256,15 @@ class ModelBuilder:
         mass: float = 0.0,
         key: str | None = None,
         custom_attributes: dict[str, Any] | None = None,
+        lock_inertia: bool = False,
     ) -> int:
-        """Adds a rigid body to the model.
+        """Adds a link (rigid body) to the model within an articulation.
+
+        This method creates a link without automatically adding a joint. To connect this link
+        to the articulation structure, you must explicitly call one of the joint methods
+        (e.g., :meth:`add_joint_revolute`, :meth:`add_joint_fixed`, etc.) after creating the link.
+
+        After calling this method and one of the joint methods, ensure that an articulation is created using :meth:`add_articulation`.
 
         Args:
             xform: The location of the body in the world frame.
@@ -1681,6 +2274,9 @@ class ModelBuilder:
             mass: Mass of the body.
             key: Key of the body (optional).
             custom_attributes: Dictionary of custom attribute names to values.
+            lock_inertia: If True, prevents subsequent shape additions from modifying this body's mass,
+                center of mass, or inertia. This does not affect merging behavior in
+                :meth:`collapse_fixed_joints`, which always accumulates mass and inertia across merged bodies.
 
         Returns:
             The index of the body in the model.
@@ -1696,18 +2292,23 @@ class ModelBuilder:
             xform = wp.transform(*xform)
         if com is None:
             com = wp.vec3()
+        else:
+            com = wp.vec3(*com)
         if I_m is None:
             I_m = wp.mat33()
+        else:
+            I_m = self._coerce_mat33(I_m)
 
         body_id = len(self.body_mass)
 
         # body data
         if armature is None:
             armature = self.default_body_armature
-        inertia = I_m + wp.mat33(np.eye(3)) * armature
+        inertia = I_m + wp.mat33(np.eye(3, dtype=np.float32)) * armature
         self.body_inertia.append(inertia)
         self.body_mass.append(mass)
         self.body_com.append(com)
+        self.body_lock_inertia.append(lock_inertia)
 
         if mass > 0.0:
             self.body_inv_mass.append(1.0 / mass)
@@ -1735,6 +2336,73 @@ class ModelBuilder:
 
         return body_id
 
+    def add_body(
+        self,
+        xform: Transform | None = None,
+        armature: float | None = None,
+        com: Vec3 | None = None,
+        I_m: Mat33 | None = None,
+        mass: float = 0.0,
+        key: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
+        lock_inertia: bool = False,
+    ) -> int:
+        """Adds a stand-alone free-floating rigid body to the model.
+
+        This is a convenience method that creates a single-body articulation with a free joint,
+        allowing the body to move freely in 6 degrees of freedom. Internally, this method calls:
+
+        1. :meth:`add_link` to create the body
+        2. :meth:`add_joint_free` to add a free joint connecting the body to the world
+        3. :meth:`add_articulation` to create a new articulation from the joint
+
+        For creating articulations with multiple linked bodies, use :meth:`add_link`,
+        the appropriate joint methods, and :meth:`add_articulation` directly.
+
+        Args:
+            xform: The location of the body in the world frame.
+            armature: Artificial inertia added to the body. If None, the default value from :attr:`default_body_armature` is used.
+            com: The center of mass of the body w.r.t its origin. If None, the center of mass is assumed to be at the origin.
+            I_m: The 3x3 inertia tensor of the body (specified relative to the center of mass). If None, the inertia tensor is assumed to be zero.
+            mass: Mass of the body.
+            key: Key of the body. When provided, the auto-created free joint and articulation
+                are assigned keys ``{key}_free_joint`` and ``{key}_articulation`` respectively.
+            custom_attributes: Dictionary of custom attribute names to values.
+            lock_inertia: If True, prevents subsequent shape additions from modifying this body's mass,
+                center of mass, or inertia. This does not affect merging behavior in
+                :meth:`collapse_fixed_joints`, which always accumulates mass and inertia across merged bodies.
+
+        Returns:
+            The index of the body in the model.
+
+        Note:
+            If the mass is zero then the body is treated as kinematic with no dynamics.
+
+        """
+        # Create the link
+        body_id = self.add_link(
+            xform=xform,
+            armature=armature,
+            com=com,
+            I_m=I_m,
+            mass=mass,
+            key=key,
+            custom_attributes=custom_attributes,
+            lock_inertia=lock_inertia,
+        )
+
+        # Add a free joint to make it float
+        joint_id = self.add_joint_free(
+            child=body_id,
+            key=f"{key}_free_joint" if key else None,
+        )
+
+        # Create an articulation from the joint
+        articulation_key = f"{key}_articulation" if key else None
+        self.add_articulation([joint_id], key=articulation_key)
+
+        return body_id
+
     # region joints
 
     def add_joint(
@@ -1758,11 +2426,15 @@ class ModelBuilder:
             joint_type (JointType): The type of joint to add (see :ref:`Joint types`).
             parent (int): The index of the parent body (-1 is the world).
             child (int): The index of the child body.
-            linear_axes (list(:class:`JointDofConfig`)): The linear axes (see :class:`JointDofConfig`) of the joint.
-            angular_axes (list(:class:`JointDofConfig`)): The angular axes (see :class:`JointDofConfig`) of the joint.
+            linear_axes (list(:class:`JointDofConfig`)): The linear axes (see :class:`JointDofConfig`) of the joint,
+                defined in the joint parent anchor frame.
+            angular_axes (list(:class:`JointDofConfig`)): The angular axes (see :class:`JointDofConfig`) of the joint,
+                defined in the joint parent anchor frame.
             key (str): The key of the joint (optional).
-            parent_xform (Transform): The transform of the joint in the parent body's local frame. If None, the identity transform is used.
-            child_xform (Transform): The transform of the joint in the child body's local frame. If None, the identity transform is used.
+            parent_xform (Transform): The transform from the parent body frame to the joint parent anchor frame.
+                If None, the identity transform is used.
+            child_xform (Transform): The transform from the child body frame to the joint child anchor frame.
+                If None, the identity transform is used.
             collision_filter_parent (bool): Whether to filter collisions between shapes of the parent and child bodies.
             enabled (bool): Whether the joint is enabled (not considered by :class:`SolverFeatherstone`).
             custom_attributes: Dictionary of custom attribute keys (see :attr:`CustomAttribute.key`) to values. Note that custom attributes with frequency :attr:`ModelAttributeFrequency.JOINT_DOF` or :attr:`ModelAttributeFrequency.JOINT_COORD` can be provided as: (1) lists with length equal to the joint's DOF or coordinate count, (2) dicts mapping DOF/coordinate indices to values, or (3) scalar values for single-DOF/single-coordinate joints (automatically expanded to lists). Custom attributes with frequency :attr:`ModelAttributeFrequency.JOINT` require a single value to be defined.
@@ -1784,9 +2456,24 @@ class ModelBuilder:
         else:
             child_xform = wp.transform(*child_xform)
 
-        if len(self.articulation_start) == 0:
-            # automatically add an articulation if none exists
-            self.add_articulation()
+        # Validate that parent and child bodies belong to the current world
+        if parent != -1:  # -1 means world/ground
+            if parent < 0 or parent >= len(self.body_world):
+                raise ValueError(f"Parent body index {parent} is out of range")
+            if self.body_world[parent] != self.current_world:
+                raise ValueError(
+                    f"Cannot create joint: parent body {parent} belongs to world {self.body_world[parent]}, "
+                    f"but current world is {self.current_world}"
+                )
+
+        if child < 0 or child >= len(self.body_world):
+            raise ValueError(f"Child body index {child} is out of range")
+        if self.body_world[child] != self.current_world:
+            raise ValueError(
+                f"Cannot create joint: child body {child} belongs to world {self.body_world[child]}, "
+                f"but current world is {self.current_world}"
+            )
+
         self.joint_type.append(joint_type)
         self.joint_parent.append(parent)
         if child not in self.joint_parents:
@@ -1800,6 +2487,7 @@ class ModelBuilder:
         self.joint_dof_dim.append((len(linear_axes), len(angular_axes)))
         self.joint_enabled.append(enabled)
         self.joint_world.append(self.current_world)
+        self.joint_articulation.append(-1)
 
         def add_axis_dim(dim: ModelBuilder.JointDofConfig):
             self.joint_axis.append(dim.axis)
@@ -1816,11 +2504,11 @@ class ModelBuilder:
             if np.isfinite(dim.limit_lower):
                 self.joint_limit_lower.append(dim.limit_lower)
             else:
-                self.joint_limit_lower.append(-JOINT_LIMIT_UNLIMITED)
+                self.joint_limit_lower.append(-MAXVAL)
             if np.isfinite(dim.limit_upper):
                 self.joint_limit_upper.append(dim.limit_upper)
             else:
-                self.joint_limit_upper.append(JOINT_LIMIT_UNLIMITED)
+                self.joint_limit_upper.append(MAXVAL)
 
         for dim in linear_axes:
             add_axis_dim(dim)
@@ -1828,6 +2516,7 @@ class ModelBuilder:
             add_axis_dim(dim)
 
         dof_count, coord_count = get_joint_dof_count(joint_type, len(linear_axes) + len(angular_axes))
+        cts_count = get_joint_constraint_count(joint_type, len(linear_axes) + len(angular_axes))
 
         for _ in range(coord_count):
             self.joint_q.append(0.0)
@@ -1841,9 +2530,11 @@ class ModelBuilder:
 
         self.joint_q_start.append(self.joint_coord_count)
         self.joint_qd_start.append(self.joint_dof_count)
+        self.joint_cts_start.append(self.joint_constraint_count)
 
         self.joint_dof_count += dof_count
         self.joint_coord_count += coord_count
+        self.joint_constraint_count += cts_count
 
         if collision_filter_parent and parent > -1:
             for child_shape in self.body_shapes[child]:
@@ -1899,9 +2590,11 @@ class ModelBuilder:
         Args:
             parent: The index of the parent body.
             child: The index of the child body.
-            parent_xform (Transform): The transform of the joint in the parent body's local frame.
-            child_xform (Transform): The transform of the joint in the child body's local frame.
-            axis (AxisType | Vec3 | JointDofConfig): The axis of rotation in the parent body's local frame, can be a :class:`JointDofConfig` object whose settings will be used instead of the other arguments.
+            parent_xform (Transform): The transform from the parent body frame to the joint parent anchor frame.
+            child_xform (Transform): The transform from the child body frame to the joint child anchor frame.
+            axis (AxisType | Vec3 | JointDofConfig): The axis of rotation in the joint parent anchor frame, which is
+                the parent body's local frame transformed by `parent_xform`. It can be a :class:`JointDofConfig` object
+                whose settings will be used instead of the other arguments.
             target_pos: The target position of the joint.
             target_vel: The target velocity of the joint.
             target_ke: The stiffness of the joint target.
@@ -1987,9 +2680,11 @@ class ModelBuilder:
         Args:
             parent: The index of the parent body.
             child: The index of the child body.
-            parent_xform (Transform): The transform of the joint in the parent body's local frame.
-            child_xform (Transform): The transform of the joint in the child body's local frame.
-            axis (AxisType | Vec3 | JointDofConfig): The axis of rotation in the parent body's local frame, can be a :class:`JointDofConfig` object whose settings will be used instead of the other arguments.
+            parent_xform (Transform): The transform from the parent body frame to the joint parent anchor frame.
+            child_xform (Transform): The transform from the child body frame to the joint child anchor frame.
+            axis (AxisType | Vec3 | JointDofConfig): The axis of translation in the joint parent anchor frame, which is
+                the parent body's local frame transformed by `parent_xform`. It can be a :class:`JointDofConfig` object
+                whose settings will be used instead of the other arguments.
             target_pos: The target position of the joint.
             target_vel: The target velocity of the joint.
             target_ke: The stiffness of the joint target.
@@ -2051,6 +2746,8 @@ class ModelBuilder:
         child: int,
         parent_xform: Transform | None = None,
         child_xform: Transform | None = None,
+        armature: float | None = None,
+        friction: float | None = None,
         key: str | None = None,
         collision_filter_parent: bool = True,
         enabled: bool = True,
@@ -2061,8 +2758,10 @@ class ModelBuilder:
         Args:
             parent: The index of the parent body.
             child: The index of the child body.
-            parent_xform (Transform): The transform of the joint in the parent body's local frame.
-            child_xform (Transform): The transform of the joint in the child body's local frame.
+            parent_xform (Transform): The transform from the parent body frame to the joint parent anchor frame.
+            child_xform (Transform): The transform from the child body frame to the joint child anchor frame.
+            armature: Artificial inertia added around the joint axes. If None, the default value from :attr:`default_joint_armature` is used.
+            friction: Friction coefficient for the joint axes. If None, the default value from :attr:`default_joint_cfg.friction` is used.
             key: The key of the joint.
             collision_filter_parent: Whether to filter collisions between shapes of the parent and child bodies.
             enabled: Whether the joint is enabled.
@@ -2071,7 +2770,30 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
+        .. note:: Target position and velocity control for ball joints is currently only supported in :class:`newton.solvers.SolverMuJoCo`.
+
         """
+
+        if armature is None:
+            armature = self.default_joint_cfg.armature
+        if friction is None:
+            friction = self.default_joint_cfg.friction
+
+        x = ModelBuilder.JointDofConfig(
+            axis=Axis.X,
+            armature=armature,
+            friction=friction,
+        )
+        y = ModelBuilder.JointDofConfig(
+            axis=Axis.Y,
+            armature=armature,
+            friction=friction,
+        )
+        z = ModelBuilder.JointDofConfig(
+            axis=Axis.Z,
+            armature=armature,
+            friction=friction,
+        )
 
         return self.add_joint(
             JointType.BALL,
@@ -2079,6 +2801,7 @@ class ModelBuilder:
             child,
             parent_xform=parent_xform,
             child_xform=child_xform,
+            angular_axes=[x, y, z],
             key=key,
             collision_filter_parent=collision_filter_parent,
             enabled=enabled,
@@ -2216,7 +2939,7 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in the :class:`newton.solvers.SolverXPBD`.
+        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
 
         """
 
@@ -2268,8 +2991,8 @@ class ModelBuilder:
             linear_axes: A list of linear axes.
             angular_axes: A list of angular axes.
             key: The key of the joint.
-            parent_xform (Transform): The transform of the joint in the parent body's local frame
-            child_xform (Transform): The transform of the joint in the child body's local frame
+            parent_xform (Transform): The transform from the parent body frame to the joint parent anchor frame.
+            child_xform (Transform): The transform from the child body frame to the joint child anchor frame.
             armature: Artificial inertia added around the joint axes. If None, the default value from :attr:`default_joint_armature` is used.
             collision_filter_parent: Whether to filter collisions between shapes of the parent and child bodies.
             enabled: Whether the joint is enabled.
@@ -2299,6 +3022,84 @@ class ModelBuilder:
             **kwargs,
         )
 
+    def add_joint_cable(
+        self,
+        parent: int,
+        child: int,
+        parent_xform: Transform | None = None,
+        child_xform: Transform | None = None,
+        stretch_stiffness: float | None = None,
+        stretch_damping: float | None = None,
+        bend_stiffness: float | None = None,
+        bend_damping: float | None = None,
+        key: str | None = None,
+        collision_filter_parent: bool = True,
+        enabled: bool = True,
+        custom_attributes: dict[str, Any] | None = None,
+        **kwargs,
+    ) -> int:
+        """Adds a cable joint to the model. It has two degrees of freedom: one linear (stretch)
+        that constrains the distance between the attachment points, and one angular (bend/twist)
+        that penalizes the relative rotation of the attachment frames.
+
+        .. note::
+
+            Cable joints are supported by :class:`newton.solvers.SolverVBD`, which uses an
+            AVBD backend for rigid bodies. For cable joints, the stretch and bend behavior
+            is defined by the parent/child attachment transforms; the joint axis stored in
+            :class:`JointDofConfig` is not currently used directly.
+
+        Args:
+            parent: The index of the parent body.
+            child: The index of the child body.
+            parent_xform (Transform): The transform from the parent body frame to the joint parent anchor frame; its
+                translation is the attachment point.
+            child_xform (Transform): The transform from the child body frame to the joint child anchor frame; its
+                translation is the attachment point.
+            stretch_stiffness: Cable stretch stiffness (stored as ``target_ke``) [N/m]. If None, defaults to 1.0e9.
+            stretch_damping: Cable stretch damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
+                this is a dimensionless (Rayleigh-style) coefficient. If None,
+                defaults to 0.0.
+            bend_stiffness: Cable bend/twist stiffness (stored as ``target_ke``) [N*m] (torque per radian). If None,
+                defaults to 0.0.
+            bend_damping: Cable bend/twist damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
+                this is a dimensionless (Rayleigh-style) coefficient. If None,
+                defaults to 0.0.
+            key: The key of the joint.
+            collision_filter_parent: Whether to filter collisions between shapes of the parent and child bodies.
+            enabled: Whether the joint is enabled.
+            custom_attributes: Dictionary of custom attribute values for JOINT, JOINT_DOF, or JOINT_COORD
+                frequency attributes.
+
+        Returns:
+            The index of the added joint.
+
+        """
+        # Linear DOF (stretch)
+        se_ke = 1.0e9 if stretch_stiffness is None else stretch_stiffness
+        se_kd = 0.0 if stretch_damping is None else stretch_damping
+        ax_lin = ModelBuilder.JointDofConfig(target_ke=se_ke, target_kd=se_kd)
+
+        # Angular DOF (bend/twist)
+        bend_ke = 0.0 if bend_stiffness is None else bend_stiffness
+        bend_kd = 0.0 if bend_damping is None else bend_damping
+        ax_ang = ModelBuilder.JointDofConfig(target_ke=bend_ke, target_kd=bend_kd)
+
+        return self.add_joint(
+            JointType.CABLE,
+            parent,
+            child,
+            parent_xform=parent_xform,
+            child_xform=child_xform,
+            linear_axes=[ax_lin],
+            angular_axes=[ax_ang],
+            key=key,
+            collision_filter_parent=collision_filter_parent,
+            enabled=enabled,
+            custom_attributes=custom_attributes,
+            **kwargs,
+        )
+
     def add_equality_constraint(
         self,
         constraint_type: Any,
@@ -2312,6 +3113,7 @@ class ModelBuilder:
         polycoef: list[float] | None = None,
         key: str | None = None,
         enabled: bool = True,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Generic method to add any type of equality constraint to this ModelBuilder.
 
@@ -2327,6 +3129,7 @@ class ModelBuilder:
             polycoef (list[float]): Polynomial coefficients for joint coupling
             key (str): Optional constraint name
             enabled (bool): Whether constraint is active
+            custom_attributes (dict): Custom attributes to set on the constraint
 
         Returns:
             Constraint index
@@ -2343,8 +3146,19 @@ class ModelBuilder:
         self.equality_constraint_polycoef.append(polycoef or [0.0, 0.0, 0.0, 0.0, 0.0])
         self.equality_constraint_key.append(key)
         self.equality_constraint_enabled.append(enabled)
+        self.equality_constraint_world.append(self.current_world)
 
-        return len(self.equality_constraint_type) - 1
+        constraint_idx = len(self.equality_constraint_type) - 1
+
+        # Process custom attributes
+        if custom_attributes:
+            self._process_custom_attributes(
+                entity_index=constraint_idx,
+                custom_attrs=custom_attributes,
+                expected_frequency=ModelAttributeFrequency.EQUALITY_CONSTRAINT,
+            )
+
+        return constraint_idx
 
     def add_equality_constraint_connect(
         self,
@@ -2353,6 +3167,7 @@ class ModelBuilder:
         anchor: Vec3 | None = None,
         key: str | None = None,
         enabled: bool = True,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a connect equality constraint to the model.
         This constraint connects two bodies at a point. It effectively defines a ball joint outside the kinematic tree.
@@ -2363,6 +3178,7 @@ class ModelBuilder:
             anchor: Anchor point on body1
             key: Optional constraint name
             enabled: Whether constraint is active
+            custom_attributes: Custom attributes to set on the constraint
 
         Returns:
             Constraint index
@@ -2375,6 +3191,7 @@ class ModelBuilder:
             anchor=anchor,
             key=key,
             enabled=enabled,
+            custom_attributes=custom_attributes,
         )
 
     def add_equality_constraint_joint(
@@ -2384,6 +3201,7 @@ class ModelBuilder:
         polycoef: list[float] | None = None,
         key: str | None = None,
         enabled: bool = True,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a joint equality constraint to the model.
         Constrains the position or angle of one joint to be a quartic polynomial of another joint. Only scalar joint types (prismatic and revolute) can be used.
@@ -2394,6 +3212,7 @@ class ModelBuilder:
             polycoef: Polynomial coefficients for joint coupling
             key: Optional constraint name
             enabled: Whether constraint is active
+            custom_attributes: Custom attributes to set on the constraint
 
         Returns:
             Constraint index
@@ -2406,6 +3225,7 @@ class ModelBuilder:
             polycoef=polycoef,
             key=key,
             enabled=enabled,
+            custom_attributes=custom_attributes,
         )
 
     def add_equality_constraint_weld(
@@ -2417,6 +3237,7 @@ class ModelBuilder:
         relpose: Transform | None = None,
         key: str | None = None,
         enabled: bool = True,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Adds a weld equality constraint to the model.
         Attaches two bodies to each other, removing all relative degrees of freedom between them (softly).
@@ -2429,6 +3250,7 @@ class ModelBuilder:
             relpose (Transform): Relative pose of body2 relative to body1. If None, the identity transform is used
             key: Optional constraint name
             enabled: Whether constraint is active
+            custom_attributes: Custom attributes to set on the constraint
 
         Returns:
             Constraint index
@@ -2441,6 +3263,7 @@ class ModelBuilder:
             anchor=anchor,
             torquescale=torquescale,
             relpose=relpose,
+            custom_attributes=custom_attributes,
             key=key,
             enabled=enabled,
         )
@@ -2489,6 +3312,8 @@ class ModelBuilder:
                 return "fixed"
             elif type == JointType.DISTANCE:
                 return "distance"
+            elif type == JointType.CABLE:
+                return "cable"
             return "unknown"
 
         def shape_type_str(type):
@@ -2528,6 +3353,7 @@ class ModelBuilder:
                 vertices.append("\n".join(shape_label))
         edges = []
         edge_labels = []
+        edge_colors = []
         for i in range(self.joint_count):
             edge = (self.joint_child[i] + 1, self.joint_parent[i] + 1)
             edges.append(edge)
@@ -2538,20 +3364,26 @@ class ModelBuilder:
             if show_joint_types:
                 joint_label += f"\n({joint_type_str(self.joint_type[i])})"
             edge_labels.append(joint_label)
+            art_id = self.joint_articulation[i]
+            if art_id == -1:
+                edge_colors.append("r")
+            else:
+                edge_colors.append("k")
 
         if plot_shapes:
             for i in range(self.shape_count):
                 edges.append((len(self.body_key) + i + 1, self.shape_body[i] + 1))
 
         # plot graph
-        G = nx.Graph()
+        G = nx.DiGraph()
         for i in range(len(vertices)):
             G.add_node(i, label=vertices[i])
         for i in range(len(edges)):
             label = edge_labels[i] if i < len(edge_labels) else ""
             G.add_edge(edges[i][0], edges[i][1], label=label)
-        pos = nx.spring_layout(G)
-        nx.draw_networkx_edges(G, pos, node_size=0, edgelist=edges[: self.joint_count])
+        pos = nx.spring_layout(G, iterations=250)
+        # pos = nx.kamada_kawai_layout(G)
+        nx.draw_networkx_edges(G, pos, node_size=100, edgelist=edges, edge_color=edge_colors, arrows=True)
         # render body vertices
         draw_args = {"node_size": 100}
         bodies = nx.subgraph(G, list(range(self.body_count + 1)))
@@ -2571,7 +3403,7 @@ class ModelBuilder:
         nx.draw_networkx_labels(G, pos, dict(enumerate(vertices)), font_size=6)
         if show_legend:
             plt.plot([], [], "s", color="orange", label="body")
-            plt.plot([], [], "k-", label="joint")
+            plt.plot([], [], "k->", label="joint (child -> parent)")
             if plot_shapes:
                 plt.plot([], [], "o", color="skyblue", label="shape")
                 plt.plot([], [], "k--", label="shape-body connection")
@@ -2587,15 +3419,17 @@ class ModelBuilder:
         merged_body_data = {}
         for i in range(self.body_count):
             key = self.body_key[i]
+            inertia_i = self._coerce_mat33(self.body_inertia[i])
             body_data[i] = {
                 "shapes": self.body_shapes[i],
                 "q": self.body_q[i],
                 "qd": self.body_qd[i],
                 "mass": self.body_mass[i],
-                "inertia": wp.mat33(*self.body_inertia[i]),
+                "inertia": inertia_i,
                 "inv_mass": self.body_inv_mass[i],
                 "inv_inertia": self.body_inv_inertia[i],
-                "com": self.body_com[i],
+                "com": wp.vec3(*self.body_com[i]),
+                "lock_inertia": self.body_lock_inertia[i],
                 "key": key,
                 "original_id": i,
             }
@@ -2611,6 +3445,7 @@ class ModelBuilder:
 
             q_start = self.joint_q_start[i]
             qd_start = self.joint_qd_start[i]
+            cts_start = self.joint_cts_start[i]
             if i < self.joint_count - 1:
                 q_dim = self.joint_q_start[i + 1] - q_start
                 qd_dim = self.joint_qd_start[i + 1] - qd_start
@@ -2625,6 +3460,7 @@ class ModelBuilder:
                 "armature": self.joint_armature[qd_start : qd_start + qd_dim],
                 "q_start": q_start,
                 "qd_start": qd_start,
+                "cts_start": cts_start,
                 "key": key,
                 "parent_xform": wp.transform_expand(self.joint_X_p[i]),
                 "child_xform": wp.transform_expand(self.joint_X_c[i]),
@@ -2658,6 +3494,16 @@ class ModelBuilder:
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
 
+        # Find bodies referenced in equality constraints that shouldn't be merged into world
+        bodies_in_constraints = set()
+        for i in range(len(self.equality_constraint_body1)):
+            body1 = self.equality_constraint_body1[i]
+            body2 = self.equality_constraint_body2[i]
+            if body1 >= 0:
+                bodies_in_constraints.add(body1)
+            if body2 >= 0:
+                bodies_in_constraints.add(body2)
+
         retained_joints = []
         retained_bodies = []
         body_remap = {-1: -1}
@@ -2672,7 +3518,21 @@ class ModelBuilder:
             nonlocal body_data
 
             joint = joint_data[(parent_body, child_body)]
-            if joint["type"] == JointType.FIXED:
+            # Don't merge fixed joints if the child body is referenced in an equality constraint
+            # and would be merged into world (last_dynamic_body == -1)
+            should_skip_merge = child_body in bodies_in_constraints and last_dynamic_body == -1
+
+            if should_skip_merge and joint["type"] == JointType.FIXED:
+                # Skip merging this fixed joint because the body is referenced in an equality constraint
+                if verbose:
+                    parent_key = self.body_key[parent_body] if parent_body > -1 else "world"
+                    child_key = self.body_key[child_body]
+                    print(
+                        f"Skipping collapse of fixed joint {joint['key']} between {parent_key} and {child_key}: "
+                        f"{child_key} is referenced in an equality constraint and cannot be merged into world"
+                    )
+
+            if joint["type"] == JointType.FIXED and not should_skip_merge:
                 joint_xform = joint["parent_xform"] * wp.transform_inverse(joint["child_xform"])
                 incoming_xform = incoming_xform * joint_xform
                 parent_key = self.body_key[parent_body] if parent_body > -1 else "world"
@@ -2751,6 +3611,7 @@ class ModelBuilder:
         self.body_mass.clear()
         self.body_inertia.clear()
         self.body_com.clear()
+        self.body_lock_inertia.clear()
         self.body_inv_mass.clear()
         self.body_inv_inertia.clear()
         self.body_world.clear()  # Clear body groups
@@ -2770,6 +3631,7 @@ class ModelBuilder:
             self.body_mass.append(m)
             self.body_inertia.append(inertia)
             self.body_com.append(body["com"])
+            self.body_lock_inertia.append(body["lock_inertia"])
             if body["inv_mass"] is None:
                 # recompute inverse mass and inertia
                 if m > 0.0:
@@ -2806,8 +3668,9 @@ class ModelBuilder:
         # remove empty articulation starts, i.e. where the start and end are the same
         self.articulation_start = list(set(self.articulation_start))
 
-        # save original joint groups before clearing
+        # save original joint worlds and articulations before clearing
         original_ = self.joint_world[:] if self.joint_world else []
+        original_articulation = self.joint_articulation[:] if self.joint_articulation else []
 
         self.joint_key.clear()
         self.joint_type.clear()
@@ -2833,6 +3696,7 @@ class ModelBuilder:
         self.joint_target_pos.clear()
         self.joint_target_vel.clear()
         self.joint_world.clear()
+        self.joint_articulation.clear()
         for joint in retained_joints:
             self.joint_key.append(joint["key"])
             self.joint_type.append(joint["type"])
@@ -2847,12 +3711,17 @@ class ModelBuilder:
             self.joint_X_p.append(joint["parent_xform"])
             self.joint_X_c.append(joint["child_xform"])
             self.joint_dof_dim.append(joint["axis_dim"])
-            # Rebuild joint group - use original group if it exists
+            # Rebuild joint world - use original world if it exists
             if original_ and joint["original_id"] < len(original_):
                 self.joint_world.append(original_[joint["original_id"]])
             else:
-                # If no group was assigned, use default -1
+                # If no world was assigned, use default -1
                 self.joint_world.append(-1)
+            # Rebuild joint articulation assignment
+            if original_articulation and joint["original_id"] < len(original_articulation):
+                self.joint_articulation.append(original_articulation[joint["original_id"]])
+            else:
+                self.joint_articulation.append(-1)
             for axis in joint["axes"]:
                 self.joint_axis.append(axis["axis"])
                 self.joint_target_ke.append(axis["target_ke"])
@@ -2864,6 +3733,61 @@ class ModelBuilder:
                 self.joint_target_pos.append(axis["target_pos"])
                 self.joint_target_vel.append(axis["target_vel"])
                 self.joint_effort_limit.append(axis["effort_limit"])
+
+        # Remap equality constraint body/joint indices and transform anchors for merged bodies
+        for i in range(len(self.equality_constraint_body1)):
+            old_body1 = self.equality_constraint_body1[i]
+            old_body2 = self.equality_constraint_body2[i]
+            body1_was_merged = False
+            body2_was_merged = False
+
+            if old_body1 in body_remap:
+                self.equality_constraint_body1[i] = body_remap[old_body1]
+            elif old_body1 in body_merged_parent:
+                self.equality_constraint_body1[i] = body_remap[body_merged_parent[old_body1]]
+                body1_was_merged = True
+
+            if old_body2 in body_remap:
+                self.equality_constraint_body2[i] = body_remap[old_body2]
+            elif old_body2 in body_merged_parent:
+                self.equality_constraint_body2[i] = body_remap[body_merged_parent[old_body2]]
+                body2_was_merged = True
+
+            constraint_type = self.equality_constraint_type[i]
+
+            # Transform anchor/relpose from merged body's frame to parent body's frame
+            if body1_was_merged:
+                merge_xform = body_merged_transform[old_body1]
+                if constraint_type == EqType.CONNECT:
+                    self.equality_constraint_anchor[i] = wp.transform_point(
+                        merge_xform, self.equality_constraint_anchor[i]
+                    )
+                if constraint_type == EqType.WELD:
+                    self.equality_constraint_relpose[i] = merge_xform * self.equality_constraint_relpose[i]
+
+            if body2_was_merged and constraint_type == EqType.WELD:
+                merge_xform = body_merged_transform[old_body2]
+                self.equality_constraint_anchor[i] = wp.transform_point(merge_xform, self.equality_constraint_anchor[i])
+                self.equality_constraint_relpose[i] = self.equality_constraint_relpose[i] * wp.transform_inverse(
+                    merge_xform
+                )
+
+            old_joint1 = self.equality_constraint_joint1[i]
+            old_joint2 = self.equality_constraint_joint2[i]
+
+            if old_joint1 in joint_remap:
+                self.equality_constraint_joint1[i] = joint_remap[old_joint1]
+            elif old_joint1 != -1:
+                if verbose:
+                    print(f"Warning: Equality constraint references removed joint {old_joint1}, disabling constraint")
+                self.equality_constraint_enabled[i] = False
+
+            if old_joint2 in joint_remap:
+                self.equality_constraint_joint2[i] = joint_remap[old_joint2]
+            elif old_joint2 != -1:
+                if verbose:
+                    print(f"Warning: Equality constraint references removed joint {old_joint2}, disabling constraint")
+                self.equality_constraint_enabled[i] = False
 
         return {
             "body_remap": body_remap,
@@ -2946,6 +3870,7 @@ class ModelBuilder:
             xform = wp.transform(*xform)
         if cfg is None:
             cfg = self.default_shape_cfg
+        cfg.validate()
         if scale is None:
             scale = (1.0, 1.0, 1.0)
 
@@ -2987,7 +3912,13 @@ class ModelBuilder:
         self.body_shapes[body].append(shape)
         self.shape_key.append(key or f"shape_{shape}")
         self.shape_transform.append(xform)
-        self.shape_flags.append(cfg.flags)
+        # Get flags and clear HYDROELASTIC for unsupported shape types (PLANE, HFIELD)
+        shape_flags = cfg.flags
+        if (shape_flags & ShapeFlags.HYDROELASTIC) and (type == GeoType.PLANE or type == GeoType.HFIELD):
+            shape_flags &= (
+                ~ShapeFlags.HYDROELASTIC
+            )  # Falling back to mesh/primitive collisions for plane and hfield shapes
+        self.shape_flags.append(shape_flags)
         self.shape_type.append(type)
         self.shape_scale.append((scale[0], scale[1], scale[2]))
         self.shape_source.append(src)
@@ -2999,19 +3930,26 @@ class ModelBuilder:
         self.shape_material_ka.append(cfg.ka)
         self.shape_material_mu.append(cfg.mu)
         self.shape_material_restitution.append(cfg.restitution)
+        self.shape_material_torsional_friction.append(cfg.torsional_friction)
+        self.shape_material_rolling_friction.append(cfg.rolling_friction)
+        self.shape_material_k_hydro.append(cfg.k_hydro)
         self.shape_contact_margin.append(
             cfg.contact_margin if cfg.contact_margin is not None else self.rigid_contact_margin
         )
         self.shape_collision_group.append(cfg.collision_group)
         self.shape_collision_radius.append(compute_shape_radius(type, scale, src))
         self.shape_world.append(self.current_world)
+        self.shape_sdf_narrow_band_range.append(cfg.sdf_narrow_band_range)
+        self.shape_sdf_target_voxel_size.append(cfg.sdf_target_voxel_size)
+        self.shape_sdf_max_resolution.append(cfg.sdf_max_resolution)
+
         if cfg.has_shape_collision and cfg.collision_filter_parent and body > -1 and body in self.joint_parents:
             for parent_body in self.joint_parents[body]:
                 if parent_body > -1:
                     for parent_shape in self.body_shapes[parent_body]:
                         self.shape_collision_filter_pairs.append((parent_shape, shape))
 
-        if not is_static and cfg.density > 0.0:
+        if not is_static and cfg.density > 0.0 and body >= 0 and not self.body_lock_inertia[body]:
             (m, c, I) = compute_shape_inertia(type, scale, src, cfg.density, cfg.is_solid, cfg.thickness)
             com_body = wp.transform_point(xform, c)
             self._update_body_mass(body, m, I, com_body, xform.q)
@@ -3138,6 +4076,77 @@ class ModelBuilder:
         return self.add_shape(
             body=body,
             type=GeoType.SPHERE,
+            xform=xform,
+            cfg=cfg,
+            scale=scale,
+            key=key,
+            custom_attributes=custom_attributes,
+        )
+
+    def add_shape_ellipsoid(
+        self,
+        body: int,
+        xform: Transform | None = None,
+        a: float = 1.0,
+        b: float = 0.75,
+        c: float = 0.5,
+        cfg: ShapeConfig | None = None,
+        as_site: bool = False,
+        key: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
+    ) -> int:
+        """Adds an ellipsoid collision shape or site to a body.
+
+        The ellipsoid is centered at its local origin as defined by `xform`, with semi-axes
+        `a`, `b`, `c` along the local X, Y, Z axes respectively.
+
+        Note:
+            Ellipsoid collision is handled by the unified GJK/MPR collision pipeline,
+            which provides accurate collision detection for all convex shape pairs.
+
+        Args:
+            body (int): The index of the parent body this shape belongs to. Use -1 for shapes not attached to any specific body.
+            xform (Transform | None): The transform of the ellipsoid in the parent body's local frame. If `None`, the identity transform `wp.transform()` is used. Defaults to `None`.
+            a (float): The semi-axis of the ellipsoid along its local X-axis. Defaults to `1.0`.
+            b (float): The semi-axis of the ellipsoid along its local Y-axis. Defaults to `0.75`.
+            c (float): The semi-axis of the ellipsoid along its local Z-axis. Defaults to `0.5`.
+            cfg (ShapeConfig | None): The configuration for the shape's properties. If `None`, uses :attr:`default_shape_cfg` (or :attr:`default_site_cfg` when `as_site=True`). If `as_site=True` and `cfg` is provided, a copy is made and site invariants are enforced via `mark_as_site()`. Defaults to `None`.
+            as_site (bool): If `True`, creates a site (non-colliding reference point) instead of a collision shape. Defaults to `False`.
+            key (str | None): An optional unique key for identifying the shape. If `None`, a default key is automatically generated. Defaults to `None`.
+            custom_attributes: Dictionary of custom attribute names to values.
+
+        Returns:
+            int: The index of the newly added shape or site.
+
+        Example:
+            Create an ellipsoid with different semi-axes:
+
+            .. doctest::
+
+                builder = newton.ModelBuilder()
+                body = builder.add_body()
+
+                # Add an ellipsoid with semi-axes 1.0, 0.5, 0.25
+                builder.add_shape_ellipsoid(
+                    body=body,
+                    a=1.0,  # X semi-axis
+                    b=0.5,  # Y semi-axis
+                    c=0.25,  # Z semi-axis
+                )
+
+                # A sphere is a special case where a = b = c
+                builder.add_shape_ellipsoid(body=body, a=0.5, b=0.5, c=0.5)
+        """
+        if cfg is None:
+            cfg = self.default_site_cfg if as_site else self.default_shape_cfg
+        elif as_site:
+            cfg = cfg.copy()
+            cfg.mark_as_site()
+
+        scale = wp.vec3(a, b, c)
+        return self.add_shape(
+            body=body,
+            type=GeoType.ELLIPSOID,
             xform=xform,
             cfg=cfg,
             scale=scale,
@@ -3653,6 +4662,8 @@ class ModelBuilder:
                             ka=self.shape_material_ka[shape],
                             mu=self.shape_material_mu[shape],
                             restitution=self.shape_material_restitution[shape],
+                            torsional_friction=self.shape_material_torsional_friction[shape],
+                            rolling_friction=self.shape_material_rolling_friction[shape],
                             thickness=self.shape_thickness[shape],
                             is_solid=self.shape_is_solid[shape],
                             collision_group=self.shape_collision_group[shape],
@@ -3704,6 +4715,9 @@ class ModelBuilder:
                             continue
                 # note we need to copy the mesh to avoid modifying the original mesh
                 self.shape_source[shape] = self.shape_source[shape].copy(vertices=rmesh.vertices, indices=rmesh.indices)
+                # mark convex_hull result as convex mesh type for efficient collision detection
+                if method == "convex_hull":
+                    self.shape_type[shape] = GeoType.CONVEX_MESH
                 remeshed_shapes.add(shape)
 
         if method == "bounding_box":
@@ -3738,6 +4752,230 @@ class ModelBuilder:
                 remeshed_shapes.add(shape)
 
         return remeshed_shapes
+
+    def add_rod(
+        self,
+        positions: list[Vec3],
+        quaternions: list[Quat],
+        radius: float = 0.1,
+        cfg: ShapeConfig | None = None,
+        stretch_stiffness: float | None = None,
+        stretch_damping: float | None = None,
+        bend_stiffness: float | None = None,
+        bend_damping: float | None = None,
+        closed: bool = False,
+        key: str | None = None,
+        wrap_in_articulation: bool = True,
+    ) -> tuple[list[int], list[int]]:
+        """Adds a rod composed of capsule bodies connected by cable joints.
+
+        Constructs a chain of capsule bodies from the given centerline points and orientations.
+        Each segment is a capsule aligned by the corresponding quaternion, and adjacent capsules
+        are connected by cable joints providing one linear (stretch) and one angular (bend/twist)
+        degree of freedom.
+
+        Args:
+            positions: Centerline node positions (segment endpoints) in world space. These are the
+                tip/end points of the capsules, with one extra point so that for ``N`` segments there
+                are ``N+1`` positions. Must have ``len(quaternions) + 1`` elements.
+            quaternions: Per-segment (per-edge) orientations in world space. Each quaternion should
+                align the capsule's local +Z with the segment direction ``positions[i+1] - positions[i]``.
+            radius: Capsule radius.
+            cfg: Shape configuration for the capsules. If None, :attr:`default_shape_cfg` is used.
+            stretch_stiffness: Stretch stiffness for the cable joints. For rods, this is treated as a
+                material-like axial/shear stiffness (commonly interpreted as EA)
+                with units [N] and is internally converted to an effective point stiffness [N/m] by dividing by
+                segment length. If None, defaults to 1.0e9.
+            stretch_damping: Stretch damping for the cable joints (applied per-joint; not length-normalized). If None,
+                defaults to 0.0.
+            bend_stiffness: Bend/twist stiffness for the cable joints. For rods, this is treated as a
+                material-like bending/twist stiffness (e.g., EI) with units [N*m^2] and is internally converted to
+                an effective per-joint stiffness [N*m] (torque per radian) by dividing by segment length. If None,
+                defaults to 0.0.
+            bend_damping: Bend/twist damping for the cable joints (applied per-joint; not length-normalized). If None,
+                defaults to 0.0.
+            closed: If True, connects the last segment back to the first to form a closed loop. If False,
+                creates an open chain. Note: rods require at least 2 segments.
+            key: Optional key prefix for bodies, shapes, and joints.
+            wrap_in_articulation: If True, the created joints are automatically wrapped into a single
+                articulation. Defaults to True to ensure valid simulation models.
+
+        Returns:
+            tuple[list[int], list[int]]: (body_indices, joint_indices). For an open chain,
+            ``len(joint_indices) == num_segments - 1``; for a closed loop, ``len(joint_indices) == num_segments``.
+
+        Articulations:
+            By default (``wrap_in_articulation=True``), the created joints are wrapped into a single
+            articulation, which avoids orphan joints during :meth:`finalize`.
+            If ``wrap_in_articulation=False``, this method will return the created joint indices but will
+            not wrap them; callers must place them into one or more articulations (via :meth:`add_articulation`)
+            before calling :meth:`finalize`.
+
+        Raises:
+            ValueError: If ``positions`` and ``quaternions`` lengths are incompatible.
+            ValueError: If the rod has fewer than 2 segments.
+
+        Note:
+            - Bend defaults are 0.0 (no bending resistance unless specified). Stretch defaults to a high
+              stiffness (1.0e9), which keeps neighboring capsules closely coupled (approximately inextensible).
+            - Internally, stretch and bend stiffnesses are pre-scaled by dividing by segment length so solver kernels
+              do not need per-segment length normalization.
+            - Damping values are passed through as provided (per joint) and are not length-normalized.
+            - Each segment is implemented as a capsule primitive. The segment's body transform is
+              placed at the start point ``positions[i]`` with a local center-of-mass offset of
+              ``(0, 0, half_height)`` so that the COM lies at the segment midpoint. The capsule shape
+              is added with a local transform of ``(0, 0, half_height)`` so it spans from the start to
+              the end along local +Z.
+        """
+        if cfg is None:
+            cfg = self.default_shape_cfg
+
+        # Stretch defaults: high stiffness to keep neighboring capsules tightly coupled
+        stretch_stiffness = 1.0e9 if stretch_stiffness is None else stretch_stiffness
+        stretch_damping = 0.0 if stretch_damping is None else stretch_damping
+        # Bend defaults: 0.0 (users must explicitly set for bending resistance)
+        bend_stiffness = 0.0 if bend_stiffness is None else bend_stiffness
+        bend_damping = 0.0 if bend_damping is None else bend_damping
+
+        # Input validation
+        if stretch_stiffness < 0.0 or bend_stiffness < 0.0:
+            raise ValueError("add_rod: stretch_stiffness and bend_stiffness must be >= 0")
+
+        # Guard against near-zero lengths: segment length is used to normalize stiffness later (EA/L, EI/L).
+        min_segment_length = 1.0e-9
+        num_segments = len(quaternions)
+        if len(positions) != num_segments + 1:
+            raise ValueError(
+                f"add_rod: positions must have {num_segments + 1} elements for {num_segments} segments, "
+                f"got {len(positions)} positions"
+            )
+        if num_segments < 2:
+            # A "rod" in this API is defined as multiple capsules coupled by cable joints.
+            # If you want a single capsule, create a body + capsule shape directly.
+            raise ValueError(
+                f"add_rod: requires at least 2 segments (got {num_segments}); "
+                "for a single capsule, create a body and add a capsule shape instead."
+            )
+
+        link_bodies = []
+        link_joints = []
+        segment_lengths: list[float] = []
+
+        # Create all bodies first
+        for i in range(num_segments):
+            p0 = positions[i]
+            p1 = positions[i + 1]
+            q = quaternions[i]
+
+            # Calculate segment properties
+            segment_length = wp.length(p1 - p0)
+            if segment_length <= min_segment_length:
+                raise ValueError(
+                    f"add_rod: segment {i} has a too-small length (length={float(segment_length):.3e}); "
+                    f"segment length must be > {min_segment_length:.1e}"
+                )
+            segment_lengths.append(float(segment_length))
+            half_height = 0.5 * segment_length
+
+            # Sanity check: ensure the capsule orientation aligns its local +Z axis with
+            # the segment direction between positions[i] and positions[i+1]. This enforces
+            # the contract that ``quaternions[i]`` is a world-space rotation taking local +Z
+            # into ``positions[i+1] - positions[i]``; otherwise the capsules will not form
+            # a proper rod.
+            seg_dir = wp.normalize(p1 - p0)
+            local_z_world = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
+            alignment = wp.dot(seg_dir, local_z_world)
+            if alignment < 0.999:
+                raise ValueError(
+                    "add_rod: quaternion at index "
+                    f"{i} does not align capsule +Z with segment (positions[i+1] - positions[i]); "
+                    "quaternions must be world-space and constructed so that local +Z maps to the "
+                    "segment direction positions[i+1] - positions[i]."
+                )
+
+            # Position body at start point, with COM offset to segment center
+            body_q = wp.transform(p0, q)
+
+            # COM offset in local coordinates: from start point to center
+            com_offset = wp.vec3(0.0, 0.0, half_height)
+
+            # Generate unique keys for each entity type to avoid conflicts
+            body_key = f"{key}_body_{i}" if key else None
+            shape_key = f"{key}_capsule_{i}" if key else None
+
+            child_body = self.add_link(xform=body_q, com=com_offset, key=body_key)
+
+            # Place capsule so it spans from start to end along +Z
+            capsule_xform = wp.transform(wp.vec3(0.0, 0.0, half_height), wp.quat_identity())
+            self.add_shape_capsule(
+                child_body,
+                xform=capsule_xform,
+                radius=radius,
+                half_height=half_height,
+                cfg=cfg,
+                key=shape_key,
+            )
+            link_bodies.append(child_body)
+
+        # Create joints connecting consecutive segments
+        # For open chains: num_segments - 1 joints
+        # For closed loops: num_segments joints (including closing joint)
+        num_joints = num_segments if closed else num_segments - 1
+        for i in range(num_joints):
+            parent_idx = i
+            child_idx = (i + 1) % num_segments  # Wraps around for closing joint when closed
+
+            parent_body = link_bodies[parent_idx]
+            child_body = link_bodies[child_idx]
+            if parent_body == child_body:
+                raise ValueError(
+                    "add_rod: invalid rod topology; attempted to create a joint connecting a body to itself. "
+                    "This should be unreachable (add_rod requires >=2 segments)."
+                )
+
+            # Parent anchor at segment end
+            parent_xform = wp.transform(wp.vec3(0.0, 0.0, segment_lengths[parent_idx]), wp.quat_identity())
+
+            # Child anchor at segment start
+            child_xform = wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity())
+
+            # Joint key: numbered 1 through num_joints
+            joint_key = f"{key}_cable_{i + 1}" if key else None
+
+            # Pre-scale rod stiffnesses here so solver kernels do not need per-segment length normalization.
+            # Use the parent segment length L.
+            #
+            # - Stretch: treat the user input as a material-like axial/shear stiffness (commonly EA) [N]
+            #   and store an effective per-joint (point-to-point) spring stiffness k_eff = EA / L [N/m].
+            # - Bend/twist: treat the user input as a material-like bending/twist stiffness (commonly EI) [N*m^2]
+            #   and store an effective per-joint angular stiffness k_eff = EI / L [N*m].
+            seg_len = segment_lengths[parent_idx]
+            stretch_ke_eff = stretch_stiffness / seg_len
+            bend_ke_eff = bend_stiffness / seg_len
+
+            joint = self.add_joint_cable(
+                parent=parent_body,
+                child=child_body,
+                parent_xform=parent_xform,
+                child_xform=child_xform,
+                bend_stiffness=bend_ke_eff,
+                bend_damping=bend_damping,
+                stretch_stiffness=stretch_ke_eff,
+                stretch_damping=stretch_damping,
+                key=joint_key,
+                collision_filter_parent=True,
+                enabled=True,
+            )
+            link_joints.append(joint)
+
+        # Optionally (by default) wrap all rod joints into a single articulation.
+        if wrap_in_articulation and link_joints:
+            # Derive a default articulation key if none is provided.
+            rod_art_key = f"{key}_articulation" if key else None
+
+            self.add_articulation(link_joints, key=rod_art_key)
+
+        return link_bodies, link_joints
 
     # endregion
 
@@ -4385,7 +5623,7 @@ class ModelBuilder:
 
         end_tri = len(self.tri_indices)
 
-        adj = wp.utils.MeshAdjacency(self.tri_indices[start_tri:end_tri], end_tri - start_tri)
+        adj = MeshAdjacency(self.tri_indices[start_tri:end_tri], end_tri - start_tri)
 
         edge_indices = np.fromiter(
             (x for e in adj.edges.values() for x in (e.o0, e.o1, e.v0, e.v1)),
@@ -4753,7 +5991,8 @@ class ModelBuilder:
 
     def add_free_joints_to_floating_bodies(self, new_bodies: Iterable[int] | None = None):
         """
-        Adds a free joint to every rigid body that is not a child in any joint and has positive mass.
+        Adds a free joint and single-joint articulation to every rigid body that is not a child in any joint
+        and has positive mass.
 
         Args:
             new_bodies (Iterable[int] or None, optional): The set of body indices to consider for adding free joints.
@@ -4761,13 +6000,30 @@ class ModelBuilder:
         Note:
             - Bodies that are already a child in any joint will be skipped.
             - Only bodies with strictly positive mass will receive a free joint.
+            - Each free joint is added to its own single-joint articulation.
             - This is useful for ensuring that all floating (unconnected) bodies are properly articulated.
         """
         # set(self.joint_child) is connected_bodies
         floating_bodies = set(new_bodies) - set(self.joint_child)
         for body_id in floating_bodies:
             if self.body_mass[body_id] > 0:
-                self.add_joint_free(child=body_id)
+                joint = self.add_joint_free(child=body_id)
+                self.add_articulation([joint])
+
+    def request_state_attributes(self, *attributes: str) -> None:
+        """
+        Request that specific state attributes be allocated when creating a State object from the finalized Model.
+
+        See :ref:`extended_state_attributes` for details and usage.
+
+        Args:
+            *attributes: Variable number of attribute names (strings).
+        """
+        # Local import to avoid adding more module-level dependencies in this large file.
+        from .state import State  # noqa: PLC0415
+
+        State.validate_extended_state_attributes(attributes)
+        self._requested_state_attributes.update(attributes)
 
     def set_coloring(self, particle_color_groups):
         """
@@ -4793,6 +6049,13 @@ class ModelBuilder:
         """
         Runs coloring algorithm to generate coloring information.
 
+        This populates both :attr:`particle_color_groups` (for particles) and
+        :attr:`body_color_groups` (for rigid bodies) on the builder, which are
+        consumed by :class:`newton.solvers.SolverVBD`.
+
+        Call :meth:`color` (or :meth:`set_coloring`) before :meth:`finalize` when using
+        :class:`newton.solvers.SolverVBD`; :meth:`finalize` does not implicitly color the model.
+
         Args:
             include_bending_energy: Whether to consider bending energy for trimeshes in the coloring process. If set to `True`, the generated
                 graph will contain all the edges connecting o1 and o2; otherwise, the graph will be equivalent to the trimesh.
@@ -4814,21 +6077,224 @@ class ModelBuilder:
             Ordered Greedy: Ton-That, Q. M., Kry, P. G., & Andrews, S. (2023). Parallel block Neo-Hookean XPBD using graph clustering. Computers & Graphics, 110, 1-10.
 
         """
-        # ignore bending energy if it is too small
-        edge_indices = np.array(self.edge_indices)
+        # Color particles only if we have edges (cloth/soft bodies)
+        if len(self.edge_indices) > 0:
+            edge_indices = np.array(self.edge_indices)
+            self.particle_color_groups = color_trimesh(
+                len(self.particle_q),
+                edge_indices,
+                include_bending,
+                algorithm=coloring_algorithm,
+                balance_colors=balance_colors,
+                target_max_min_color_ratio=target_max_min_color_ratio,
+            )
+        else:
+            # No edges to color - assign all particles to single color group
+            if len(self.particle_q) > 0:
+                self.particle_color_groups = [np.arange(len(self.particle_q), dtype=int)]
+            else:
+                self.particle_color_groups = []
 
-        self.particle_color_groups = color_trimesh(
-            len(self.particle_q),
-            edge_indices,
-            include_bending,
+        # Also color rigid bodies based on joint connectivity
+        self.body_color_groups = color_rigid_bodies(
+            self.body_count,
+            self.joint_parent,
+            self.joint_child,
             algorithm=coloring_algorithm,
             balance_colors=balance_colors,
             target_max_min_color_ratio=target_max_min_color_ratio,
         )
 
-    def finalize(self, device: Devicelike | None = None, requires_grad: bool = False) -> Model:
+    def _validate_world_ordering(self):
+        """Validate that world indices are monotonic, contiguous, and properly ordered.
+
+        This method checks:
+        1. World indices are monotonic (non-decreasing after first non-negative)
+        2. World indices are contiguous (no gaps in sequence)
+        3. Global entities (world -1) only appear at beginning or end of arrays
+        4. All world indices are in valid range [-1, num_worlds-1]
+
+        Raises:
+            ValueError: If any validation check fails.
         """
-        Finalize the builder and create a concrete Model for simulation.
+        # List of all world arrays to validate
+        world_arrays = [
+            ("particle_world", self.particle_world),
+            ("body_world", self.body_world),
+            ("shape_world", self.shape_world),
+            ("joint_world", self.joint_world),
+            ("articulation_world", self.articulation_world),
+            ("equality_constraint_world", self.equality_constraint_world),
+        ]
+
+        all_world_indices = set()
+
+        for array_name, world_array in world_arrays:
+            if not world_array:
+                continue
+
+            arr = np.array(world_array, dtype=np.int32)
+
+            # Check for invalid world indices (must be in range [-1, num_worlds-1])
+            max_valid = self.num_worlds - 1
+            invalid_indices = np.where((arr < -1) | (arr > max_valid))[0]
+            if len(invalid_indices) > 0:
+                invalid_values = arr[invalid_indices]
+                raise ValueError(
+                    f"Invalid world index in {array_name}: found value(s) {invalid_values.tolist()} "
+                    f"at indices {invalid_indices.tolist()}. Valid range is -1 to {max_valid} (num_worlds={self.num_worlds})."
+                )
+
+            # Check for global entity positioning (world -1)
+            # Find first and last occurrence of -1
+            negative_indices = np.where(arr == -1)[0]
+            if len(negative_indices) > 0:
+                # Check that all -1s form contiguous blocks at start and/or end
+                # Count -1s at the start
+                start_neg_count = 0
+                for i in range(len(arr)):
+                    if arr[i] == -1:
+                        start_neg_count += 1
+                    else:
+                        break
+
+                # Count -1s at the end (but only if they don't overlap with start)
+                end_neg_count = 0
+                if start_neg_count < len(arr):  # There are non-negative values after the start block
+                    for i in range(len(arr) - 1, -1, -1):
+                        if arr[i] == -1:
+                            end_neg_count += 1
+                        else:
+                            break
+
+                expected_neg_count = start_neg_count + end_neg_count
+                actual_neg_count = len(negative_indices)
+
+                if expected_neg_count != actual_neg_count:
+                    # There are -1s in the middle
+                    raise ValueError(
+                        f"Invalid world ordering in {array_name}: global entities (world -1) "
+                        f"must only appear at the beginning or end of the array, not in the middle. "
+                        f"Found -1 values at indices: {negative_indices.tolist()}"
+                    )
+
+            # Check monotonic ordering for non-negative values
+            non_neg_mask = arr >= 0
+            if np.any(non_neg_mask):
+                non_neg_values = arr[non_neg_mask]
+
+                # Check that non-negative values are monotonic (non-decreasing)
+                if not np.all(non_neg_values[1:] >= non_neg_values[:-1]):
+                    # Find where the order breaks
+                    for i in range(1, len(non_neg_values)):
+                        if non_neg_values[i] < non_neg_values[i - 1]:
+                            raise ValueError(
+                                f"Invalid world ordering in {array_name}: world indices must be monotonic "
+                                f"(non-decreasing). Found world {non_neg_values[i]} after world {non_neg_values[i - 1]}."
+                            )
+
+                # Collect all non-negative world indices for contiguity check
+                all_world_indices.update(non_neg_values)
+
+        # Check contiguity: all world indices should form a sequence 0, 1, 2, ..., n-1
+        if all_world_indices:
+            world_list = sorted(all_world_indices)
+            expected = list(range(world_list[-1] + 1))
+
+            if world_list != expected:
+                missing = set(expected) - set(world_list)
+                raise ValueError(
+                    f"World indices are not contiguous. Missing world(s): {sorted(missing)}. "
+                    f"Found worlds: {world_list}. Worlds must form a continuous sequence starting from 0."
+                )
+
+    def _validate_joints(self):
+        """Validate that all joints belong to an articulation, except for "loop joints".
+
+        Loop joints connect two bodies that are already reachable via articulated joints
+        (used to create kinematic loops, converted to equality constraints by MuJoCo solver).
+
+        Raises:
+            ValueError: If any validation check fails.
+        """
+        if self.joint_count > 0:
+            # First, find all bodies reachable via articulated joints
+            articulated_bodies = set()
+            articulated_bodies.add(-1)  # World is always reachable
+            for i, art in enumerate(self.joint_articulation):
+                if art >= 0:  # Joint is in an articulation
+                    child = self.joint_child[i]
+                    articulated_bodies.add(child)
+
+            # Now check for true orphan joints: non-articulated joints whose child
+            # is NOT reachable via other articulated joints
+            orphan_joints = []
+            for i, art in enumerate(self.joint_articulation):
+                if art < 0:  # Joint is not in an articulation
+                    child = self.joint_child[i]
+                    if child not in articulated_bodies:
+                        # This is a true orphan - the child body has no articulated path
+                        orphan_joints.append(i)
+                    # else: this is a loop joint - child is already reachable, so it's allowed
+
+            if orphan_joints:
+                joint_keys = [self.joint_key[i] for i in orphan_joints[:5]]  # Show first 5
+                raise ValueError(
+                    f"Found {len(orphan_joints)} joint(s) not belonging to any articulation. "
+                    f"Call add_articulation() for all joints. Orphan joints: {joint_keys}"
+                    + ("..." if len(orphan_joints) > 5 else "")
+                )
+
+    def _validate_shapes(self) -> bool:
+        """Validate shape contact margins against thickness for stable broad phase detection.
+
+        Thickness is an outward offset from a shape's surface, while AABBs are expanded
+        by `contact_margin`. For reliable broad phase detection, each colliding shape
+        should satisfy `contact_margin >= thickness` so that thickened surfaces produce
+        overlapping AABBs.
+
+        This check only considers shapes that participate in collisions (with the
+        `COLLIDE_SHAPES` or `COLLIDE_PARTICLES` flag).
+
+        Warns:
+            UserWarning: If any colliding shape has `thickness > contact_margin`.
+
+        Returns:
+            bool: True if no shapes with thickness > contact_margin, False otherwise.
+        """
+        collision_flags_mask = ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES
+        shapes_with_bad_margin = []
+        for i in range(self.shape_count):
+            # Skip shapes that don't participate in any collisions (e.g., sites, visual-only)
+            if not (self.shape_flags[i] & collision_flags_mask):
+                continue
+            thickness = self.shape_thickness[i]
+            margin = self.shape_contact_margin[i]
+            if thickness > margin:
+                shapes_with_bad_margin.append(
+                    f"{self.shape_key[i] or f'shape_{i}'} (thickness={thickness:.6g}, margin={margin:.6g})"
+                )
+        if shapes_with_bad_margin:
+            example_shapes = shapes_with_bad_margin[:5]
+            warnings.warn(
+                f"Found {len(shapes_with_bad_margin)} shape(s) with thickness > contact_margin. "
+                f"This can cause missed collisions in broad phase since AABBs are only expanded by contact_margin. "
+                f"Set contact_margin >= thickness for each shape. "
+                f"Affected shapes: {example_shapes}" + ("..." if len(shapes_with_bad_margin) > 5 else ""),
+                stacklevel=2,
+            )
+        return len(shapes_with_bad_margin) == 0
+
+    def finalize(
+        self,
+        device: Devicelike | None = None,
+        requires_grad: bool = False,
+        skip_validation_worlds: bool = False,
+        skip_validation_joints: bool = False,
+        skip_validation_shapes: bool = False,
+    ) -> Model:
+        """
+        Finalize the builder and create a concrete :class:`~newton.Model` for simulation.
 
         This method transfers all simulation data from the builder to device memory,
         returning a Model object ready for simulation. It should be called after all
@@ -4837,6 +6303,9 @@ class ModelBuilder:
         Args:
             device: The simulation device to use (e.g., 'cpu', 'cuda'). If None, uses the current Warp device.
             requires_grad: If True, enables gradient computation for the model (for differentiable simulation).
+            skip_validation_worlds: If True, skips validation of world ordering and contiguity. Default is False.
+            skip_validation_joints: If True, skips validation of joints belonging to an articulation. Default is False.
+            skip_validation_shapes: If True, skips validation of shapes having valid contact margins. Default is False.
 
         Returns:
             Model: A fully constructed Model object containing all simulation data on the specified device.
@@ -4852,6 +6321,18 @@ class ModelBuilder:
         # ensure the world count is set correctly
         self.num_worlds = max(1, self.num_worlds)
 
+        # validate world ordering and contiguity
+        if not skip_validation_worlds:
+            self._validate_world_ordering()
+
+        # validate joints belong to an articulation
+        if not skip_validation_joints:
+            self._validate_joints()
+
+        # validate shapes have valid contact margins
+        if not skip_validation_shapes:
+            self._validate_shapes()
+
         # construct particle inv masses
         ms = np.array(self.particle_mass, dtype=np.float32)
         # static particles (with zero mass) have zero inverse mass
@@ -4862,6 +6343,7 @@ class ModelBuilder:
             # construct Model (non-time varying) data
 
             m = Model(device)
+            m.request_state_attributes(*self._requested_state_attributes)
             m.requires_grad = requires_grad
 
             m.num_worlds = self.num_worlds
@@ -4887,7 +6369,10 @@ class ModelBuilder:
             m.particle_color_groups = [wp.array(group, dtype=int) for group in self.particle_color_groups]
 
             # hash-grid for particle interactions
-            m.particle_grid = wp.HashGrid(128, 128, 128)
+            if self.particle_count > 1 and m.particle_max_radius > 0.0:
+                m.particle_grid = wp.HashGrid(128, 128, 128)
+            else:
+                m.particle_grid = None
 
             # ---------------------
             # collision geometry
@@ -4931,10 +6416,173 @@ class ModelBuilder:
             m.shape_material_restitution = wp.array(
                 self.shape_material_restitution, dtype=wp.float32, requires_grad=requires_grad
             )
+            m.shape_material_torsional_friction = wp.array(
+                self.shape_material_torsional_friction, dtype=wp.float32, requires_grad=requires_grad
+            )
+            m.shape_material_rolling_friction = wp.array(
+                self.shape_material_rolling_friction, dtype=wp.float32, requires_grad=requires_grad
+            )
+            m.shape_material_k_hydro = wp.array(
+                self.shape_material_k_hydro, dtype=wp.float32, requires_grad=requires_grad
+            )
             m.shape_contact_margin = wp.array(self.shape_contact_margin, dtype=wp.float32, requires_grad=requires_grad)
 
             m.shape_collision_filter_pairs = set(self.shape_collision_filter_pairs)
             m.shape_collision_group = wp.array(self.shape_collision_group, dtype=wp.int32)
+
+            # ---------------------
+            # Compute SDFs for mesh shapes (per-shape opt-in via sdf_max_resolution, sdf_target_voxel_size or is_hydroelastic)
+            from ..geometry.sdf_utils import (  # noqa: PLC0415
+                SDFData,
+                compute_sdf,
+                create_empty_sdf_data,
+            )
+
+            # Check if we're running on GPU - wp.Volume only supports CUDA
+            current_device = wp.get_device(device)
+            is_gpu = current_device.is_cuda
+
+            # Check if there are any mesh shapes with collision enabled that request SDF generation
+            has_sdf_meshes = any(
+                stype == GeoType.MESH
+                and ssrc is not None
+                and sflags & ShapeFlags.COLLIDE_SHAPES
+                and (sdf_max_resolution is not None or sdf_target_voxel_size is not None)
+                for stype, ssrc, sflags, sdf_max_resolution, sdf_target_voxel_size in zip(
+                    self.shape_type,
+                    self.shape_source,
+                    self.shape_flags,
+                    self.shape_sdf_max_resolution,
+                    self.shape_sdf_target_voxel_size,
+                    strict=True,
+                )
+            )
+
+            # Check if there are any shapes with hydroelastic collision enabled
+            has_hydroelastic_shapes = any(
+                (sflags & ShapeFlags.HYDROELASTIC) and (sflags & ShapeFlags.COLLIDE_SHAPES)
+                for sflags in self.shape_flags
+            )
+
+            if has_sdf_meshes and not is_gpu:
+                raise ValueError(
+                    "SDF generation for mesh shapes (sdf_max_resolution != None) requires a CUDA-capable GPU device. "
+                    "wp.Volume (used for SDF generation) only supports CUDA. "
+                    "Either set sdf_max_resolution=None for all mesh shapes or use a CUDA device."
+                )
+
+            if has_hydroelastic_shapes and not is_gpu:
+                raise ValueError(
+                    "Hydroelastic collision (is_hydroelastic=True) requires a CUDA-capable GPU device. "
+                    "wp.Volume (used for SDF generation) only supports CUDA. "
+                    "Either set is_hydroelastic=False for all shapes or use a CUDA device."
+                )
+
+            if has_sdf_meshes or has_hydroelastic_shapes:
+                sdf_data_list = []
+                # Keep volume objects alive for reference counting
+                sdf_volumes = []
+                sdf_coarse_volumes = []
+
+                # caches
+                sdf_cache = {}
+
+                sdf_block_coords = []  # flat array of coordinates of active SDF tiles
+                sdf_shape2blocks = []  # array indexing into sdf_block_coords for each shape. Multiple shapes can index into the same block range.
+
+                # Create empty SDF data once for reuse by non-SDF shapes
+                empty_sdf_data = create_empty_sdf_data()
+
+                for i in range(len(self.shape_type)):
+                    shape_type = self.shape_type[i]
+                    shape_src = self.shape_source[i]
+                    shape_flags = self.shape_flags[i]
+                    shape_scale = self.shape_scale[i]
+                    shape_thickness = self.shape_thickness[i]
+                    shape_contact_margin = self.shape_contact_margin[i]
+                    sdf_narrow_band_range = self.shape_sdf_narrow_band_range[i]
+                    sdf_target_voxel_size = self.shape_sdf_target_voxel_size[i]
+                    sdf_max_resolution = self.shape_sdf_max_resolution[i]
+                    is_hydroelastic = bool(shape_flags & ShapeFlags.HYDROELASTIC)
+
+                    # Determine if this shape needs SDF:
+                    # - Mesh shapes with sdf_max_resolution/sdf_target_voxel_size set, OR
+                    # - Any colliding shape with is_hydroelastic=True
+                    needs_sdf = (
+                        shape_type == GeoType.MESH
+                        and shape_src is not None
+                        and shape_flags & ShapeFlags.COLLIDE_SHAPES
+                        and (sdf_max_resolution is not None or sdf_target_voxel_size is not None)
+                    ) or (is_hydroelastic and shape_flags & ShapeFlags.COLLIDE_SHAPES)
+
+                    if needs_sdf:
+                        # Mesh-sdf collisions handle shape scaling at collision time,
+                        # in which case we can compute SDF for this mesh shape in unscaled local space here.
+                        # For hydrelastic collisions this impact of this approximation has yet to be quantified
+                        # so we will bake scale into the SDF data here for now.
+                        bake_scale = is_hydroelastic
+
+                        cache_key = (
+                            hash(shape_src),
+                            shape_type,
+                            shape_thickness,
+                            shape_contact_margin,
+                            tuple(sdf_narrow_band_range),
+                            sdf_target_voxel_size,
+                            sdf_max_resolution,
+                            tuple(shape_scale) if bake_scale else None,
+                        )
+                        if cache_key in sdf_cache:
+                            idx = sdf_cache[cache_key]
+                            sdf_data = sdf_data_list[idx]
+                            sparse_volume = sdf_volumes[idx]
+                            coarse_volume = sdf_coarse_volumes[idx]
+                            shape2blocks = [sdf_shape2blocks[idx][0], sdf_shape2blocks[idx][1]]
+                        else:
+                            sdf_data, sparse_volume, coarse_volume, block_coords = compute_sdf(
+                                mesh_src=shape_src,
+                                shape_type=shape_type,
+                                shape_scale=shape_scale,
+                                shape_thickness=shape_thickness,
+                                narrow_band_distance=sdf_narrow_band_range,
+                                margin=shape_contact_margin,
+                                target_voxel_size=sdf_target_voxel_size,
+                                max_resolution=sdf_max_resolution,
+                                bake_scale=bake_scale,
+                            )
+                            sdf_cache[cache_key] = i
+                            block_start_idx = len(sdf_block_coords)
+                            num_blocks = len(block_coords)
+                            shape2blocks = [block_start_idx, block_start_idx + num_blocks]
+                            sdf_block_coords.extend(block_coords)
+                    else:
+                        # Non-SDF shapes get empty SDFData
+                        sdf_data = empty_sdf_data
+                        sparse_volume = None
+                        coarse_volume = None
+                        shape2blocks = [0, 0]
+
+                    sdf_data_list.append(sdf_data)
+                    sdf_volumes.append(sparse_volume)
+                    sdf_coarse_volumes.append(coarse_volume)
+                    sdf_shape2blocks.append(shape2blocks)
+
+                # Create array of SDFData structs
+                m.shape_sdf_data = wp.array(sdf_data_list, dtype=SDFData, device=device)
+                # Keep volume objects alive for reference counting
+                m.shape_sdf_volume = sdf_volumes
+                m.shape_sdf_coarse_volume = sdf_coarse_volumes
+                m.shape_sdf_block_coords = wp.array(sdf_block_coords, dtype=wp.vec3us)
+                m.shape_sdf_shape2blocks = wp.array(sdf_shape2blocks, dtype=wp.vec2i)
+            else:
+                # SDF mesh-mesh collision and hydroelastics not enabled or no colliding meshes/shapes
+                # Still need one SDFData per shape (all empty) so narrow phase can safely access shape_sdf_data[shape_idx]
+                empty_sdf_data = create_empty_sdf_data()
+                m.shape_sdf_data = wp.array([empty_sdf_data] * len(self.shape_type), dtype=SDFData, device=device)
+                m.shape_sdf_volume = [None] * len(self.shape_type)
+                m.shape_sdf_coarse_volume = [None] * len(self.shape_type)
+                m.shape_sdf_block_coords = wp.array([], dtype=wp.vec3us)
+                m.shape_sdf_shape2blocks = wp.array([], dtype=wp.vec2i)
 
             # ---------------------
             # springs
@@ -5076,6 +6724,14 @@ class ModelBuilder:
             m.body_key = self.body_key
             m.body_world = wp.array(self.body_world, dtype=wp.int32)
 
+            # body colors
+            if self.body_color_groups:
+                body_colors = np.empty(self.body_count, dtype=int)
+                for color in range(len(self.body_color_groups)):
+                    body_colors[self.body_color_groups[color]] = color
+                m.body_colors = wp.array(body_colors, dtype=int)
+                m.body_color_groups = [wp.array(group, dtype=int) for group in self.body_color_groups]
+
             # joints
             m.joint_type = wp.array(self.joint_type, dtype=wp.int32)
             m.joint_parent = wp.array(self.joint_parent, dtype=wp.int32)
@@ -5096,6 +6752,7 @@ class ModelBuilder:
             for parent in self.joint_parent:
                 parent_joint.append(child_to_joint.get(parent, -1))
             m.joint_ancestor = wp.array(parent_joint, dtype=wp.int32)
+            m.joint_articulation = wp.array(self.joint_articulation, dtype=wp.int32)
 
             # dynamics properties
             m.joint_armature = wp.array(self.joint_armature, dtype=wp.float32, requires_grad=requires_grad)
@@ -5112,7 +6769,7 @@ class ModelBuilder:
             m.joint_limit_upper = wp.array(self.joint_limit_upper, dtype=wp.float32, requires_grad=requires_grad)
             m.joint_limit_ke = wp.array(self.joint_limit_ke, dtype=wp.float32, requires_grad=requires_grad)
             m.joint_limit_kd = wp.array(self.joint_limit_kd, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_enabled = wp.array(self.joint_enabled, dtype=wp.int32)
+            m.joint_enabled = wp.array(self.joint_enabled, dtype=wp.bool)
 
             # 'close' the start index arrays with a sentinel value
             joint_q_start = copy.copy(self.joint_q_start)
@@ -5151,13 +6808,15 @@ class ModelBuilder:
             m.equality_constraint_polycoef = wp.array(self.equality_constraint_polycoef, dtype=wp.float32)
             m.equality_constraint_key = self.equality_constraint_key
             m.equality_constraint_enabled = wp.array(self.equality_constraint_enabled, dtype=wp.bool)
+            m.equality_constraint_world = wp.array(self.equality_constraint_world, dtype=wp.int32)
 
             # counts
             m.joint_count = self.joint_count
             m.joint_dof_count = self.joint_dof_count
             m.joint_coord_count = self.joint_coord_count
+            m.joint_constraint_count = self.joint_constraint_count
             m.particle_count = len(self.particle_q)
-            m.body_count = len(self.body_q)
+            m.body_count = self.body_count
             m.shape_count = len(self.shape_type)
             m.tri_count = len(self.tri_poses)
             m.tet_count = len(self.tet_poses)
@@ -5170,16 +6829,20 @@ class ModelBuilder:
             self.find_shape_contact_pairs(m)
             m.rigid_contact_max = count_rigid_contact_points(m)
 
-            m.rigid_contact_torsional_friction = self.rigid_contact_torsional_friction
-            m.rigid_contact_rolling_friction = self.rigid_contact_rolling_friction
-
             # enable ground plane
             m.up_axis = self.up_axis
             m.up_vector = np.array(self.up_vector, dtype=wp.float32)
 
-            # set gravity
+            # set gravity - create per-world gravity array for multi-world support
+            if self.world_gravity:
+                # Use per-world gravity from world_gravity list
+                gravity_vecs = [wp.vec3(*g) for g in self.world_gravity]
+            else:
+                # Fallback: use scalar gravity for all worlds
+                gravity_vec = wp.vec3(*(g * self.gravity for g in self.up_vector))
+                gravity_vecs = [gravity_vec] * self.num_worlds
             m.gravity = wp.array(
-                [wp.vec3(*(g * self.gravity for g in self.up_vector))],
+                gravity_vecs,
                 dtype=wp.vec3,
                 device=device,
                 requires_grad=requires_grad,
@@ -5190,30 +6853,81 @@ class ModelBuilder:
             if not self.custom_attributes:
                 return m
 
+            # Resolve authoritative counts for custom frequencies
+            # Use incremental _custom_frequency_counts as primary source, with safety fallback
+            custom_frequency_counts: dict[str, int] = {}
+            frequency_max_lens: dict[str, int] = {}  # Track max len(values) per frequency as fallback
+
+            # First pass: collect max len(values) per frequency as fallback
+            for _full_key, custom_attr in self.custom_attributes.items():
+                freq_key = custom_attr.frequency_key
+                if isinstance(freq_key, str):
+                    attr_len = len(custom_attr.values) if custom_attr.values else 0
+                    frequency_max_lens[freq_key] = max(frequency_max_lens.get(freq_key, 0), attr_len)
+
+            # Determine authoritative counts: prefer _custom_frequency_counts, fallback to max lens
+            for freq_key, max_len in frequency_max_lens.items():
+                if freq_key in self._custom_frequency_counts:
+                    # Use authoritative incremental counter
+                    custom_frequency_counts[freq_key] = self._custom_frequency_counts[freq_key]
+                else:
+                    # Safety fallback: use max observed length
+                    custom_frequency_counts[freq_key] = max_len
+
+            # Relaxed validation: warn about attributes with fewer values than frequency count
+            for full_key, custom_attr in self.custom_attributes.items():
+                freq_key = custom_attr.frequency_key
+                if isinstance(freq_key, str):
+                    attr_count = len(custom_attr.values) if custom_attr.values else 0
+                    expected_count = custom_frequency_counts[freq_key]
+                    if attr_count < expected_count:
+                        warnings.warn(
+                            f"Custom attribute '{full_key}' has {attr_count} values but frequency '{freq_key}' "
+                            f"expects {expected_count}. Missing values will be filled with defaults.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+
+            # Store custom frequency counts on the model for selection.py and other consumers
+            m.custom_frequency_counts = custom_frequency_counts
+
             # Process custom attributes
             for _full_key, custom_attr in self.custom_attributes.items():
-                frequency = custom_attr.frequency
+                freq_key = custom_attr.frequency_key
 
                 # determine count by frequency
-                if frequency == ModelAttributeFrequency.ONCE:
+                if isinstance(freq_key, str):
+                    # Custom frequency: count determined by validated frequency count
+                    count = custom_frequency_counts.get(freq_key, 0)
+                elif freq_key == ModelAttributeFrequency.ONCE:
                     count = 1
-                elif frequency == ModelAttributeFrequency.BODY:
+                elif freq_key == ModelAttributeFrequency.BODY:
                     count = m.body_count
-                elif frequency == ModelAttributeFrequency.SHAPE:
+                elif freq_key == ModelAttributeFrequency.SHAPE:
                     count = m.shape_count
-                elif frequency == ModelAttributeFrequency.JOINT:
+                elif freq_key == ModelAttributeFrequency.JOINT:
                     count = m.joint_count
-                elif frequency == ModelAttributeFrequency.JOINT_DOF:
+                elif freq_key == ModelAttributeFrequency.JOINT_DOF:
                     count = m.joint_dof_count
-                elif frequency == ModelAttributeFrequency.JOINT_COORD:
+                elif freq_key == ModelAttributeFrequency.JOINT_COORD:
                     count = m.joint_coord_count
-                elif frequency == ModelAttributeFrequency.ARTICULATION:
+                elif freq_key == ModelAttributeFrequency.JOINT_CONSTRAINT:
+                    count = m.joint_constraint_count
+                elif freq_key == ModelAttributeFrequency.ARTICULATION:
                     count = m.articulation_count
+                elif freq_key == ModelAttributeFrequency.WORLD:
+                    count = m.num_worlds
+                elif freq_key == ModelAttributeFrequency.EQUALITY_CONSTRAINT:
+                    count = m.equality_constraint_count
                 else:
                     continue
 
+                # Skip empty custom frequency attributes
+                if count == 0:
+                    continue
+
                 wp_arr = custom_attr.build_array(count, device=device, requires_grad=requires_grad)
-                m.add_attribute(custom_attr.name, wp_arr, frequency, custom_attr.assignment, custom_attr.namespace)
+                m.add_attribute(custom_attr.name, wp_arr, freq_key, custom_attr.assignment, custom_attr.namespace)
 
             return m
 

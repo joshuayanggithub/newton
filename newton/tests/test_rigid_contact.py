@@ -110,18 +110,14 @@ def test_shapes_on_plane(test, device, solver_fn):
     for i, scale in enumerate([0.5, 1.0]):
         y_pos = i * 1.5
 
-        builder.add_articulation()
         b = builder.add_body(xform=wp.transform(wp.vec3(0.0, y_pos, 1.0), wp.quat_identity()))
-        builder.add_joint_free(b)
         builder.add_shape_sphere(
             body=b,
             radius=0.1 * scale,
         )
         expected_end_positions.append(wp.vec3(0.0, y_pos, 0.1 * scale))
 
-        builder.add_articulation()
         b = builder.add_body(xform=wp.transform(wp.vec3(2.0, y_pos, 1.0), wp.quat_identity()))
-        builder.add_joint_free(b)
         # Apply Y-axis rotation to capsule
         xform = wp.transform(wp.vec3(), quat_between_axes(newton.Axis.Z, newton.Axis.Y))
         builder.add_shape_capsule(
@@ -132,9 +128,7 @@ def test_shapes_on_plane(test, device, solver_fn):
         )
         expected_end_positions.append(wp.vec3(2.0, y_pos, 0.1 * scale))
 
-        builder.add_articulation()
         b = builder.add_body(xform=wp.transform(wp.vec3(4.0, y_pos, 1.0), wp.quat_identity()))
-        builder.add_joint_free(b)
         builder.add_shape_box(
             body=b,
             hx=0.2 * scale,
@@ -143,9 +137,7 @@ def test_shapes_on_plane(test, device, solver_fn):
         )
         expected_end_positions.append(wp.vec3(4.0, y_pos, 0.3 * scale))
 
-        builder.add_articulation()
         b = builder.add_body(xform=wp.transform(wp.vec3(5.0, y_pos, 1.0), wp.quat_identity()))
-        builder.add_joint_free(b)
         builder.add_shape_cylinder(
             body=b,
             radius=0.1 * scale,
@@ -153,9 +145,7 @@ def test_shapes_on_plane(test, device, solver_fn):
         )
         expected_end_positions.append(wp.vec3(5.0, y_pos, 0.3 * scale))
 
-        builder.add_articulation()
         b = builder.add_body(xform=wp.transform(wp.vec3(7.0, y_pos, 1.0), wp.quat_identity()))
-        builder.add_joint_free(b)
         builder.add_shape_mesh(
             body=b,
             mesh=cube_mesh,
@@ -282,12 +272,10 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
 
     # Cube 1 (left side)
     body_cube1 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_a, q=cube_quat))
-    builder.add_joint_free(body_cube1)
     builder.add_shape_box(body=body_cube1, hx=CUBE_SIZE / 2, hy=CUBE_SIZE / 2, hz=CUBE_SIZE / 2)
 
     # Cube 2 (right side)
     body_cube2 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_b, q=cube_quat))
-    builder.add_joint_free(body_cube2)
     builder.add_shape_box(body=body_cube2, hx=CUBE_SIZE / 2, hy=CUBE_SIZE / 2, hz=CUBE_SIZE / 2)
 
     # Spheres
@@ -296,11 +284,9 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
 
     sphere_radius = CUBE_SIZE / 2
     body_sphere1 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_a, q=cube_quat))
-    builder.add_joint_free(body_sphere1)
     builder.add_shape_sphere(body=body_sphere1, radius=sphere_radius)
 
     body_sphere2 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_b, q=cube_quat))
-    builder.add_joint_free(body_sphere2)
     builder.add_shape_sphere(body=body_sphere2, radius=sphere_radius)
 
     # Capsule
@@ -312,7 +298,6 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
     capsule_quat = cube_quat * capsule_local_quat
 
     body_capsule = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_capsule, q=capsule_quat))
-    builder.add_joint_free(body_capsule)
     builder.add_shape_capsule(body=body_capsule, radius=capsule_radius, half_height=capsule_height / 2)
 
     # Cylinder
@@ -324,7 +309,6 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
     cylinder_quat = cube_quat * cylinder_local_quat
 
     body_cylinder = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_cylinder, q=cylinder_quat))
-    builder.add_joint_free(body_cylinder)
     builder.add_shape_cylinder(body=body_cylinder, radius=cylinder_radius, half_height=cylinder_height / 2)
 
     # Two more cubes after the cylinder
@@ -333,12 +317,10 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
 
     # Cube 3 (left side)
     body_cube3 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_a, q=cube_quat))
-    builder.add_joint_free(body_cube3)
     builder.add_shape_box(body=body_cube3, hx=CUBE_SIZE / 2, hy=CUBE_SIZE / 2, hz=CUBE_SIZE / 2)
 
     # Cube 4 (right side)
     body_cube4 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_b, q=cube_quat))
-    builder.add_joint_free(body_cube4)
     builder.add_shape_box(body=body_cube4, hx=CUBE_SIZE / 2, hy=CUBE_SIZE / 2, hz=CUBE_SIZE / 2)
 
     # Two cones after the cubes (z-axis aligned with ramp_up)
@@ -351,12 +333,10 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
 
     # Cone 1 (left side)
     body_cone1 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_a, q=cone_quat))
-    builder.add_joint_free(body_cone1)
     builder.add_shape_cone(body=body_cone1, radius=cone_radius, half_height=cone_height / 2)
 
     # Cone 2 (right side)
     body_cone2 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_b, q=cone_quat))
-    builder.add_joint_free(body_cone2)
     builder.add_shape_cone(body=body_cone2, radius=cone_radius, half_height=cone_height / 2)
 
     # Two more cubes after the cones
@@ -365,12 +345,10 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
 
     # Cube 5 (left side)
     body_cube5 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_a, q=cube_quat))
-    builder.add_joint_free(body_cube5)
     builder.add_shape_box(body=body_cube5, hx=CUBE_SIZE / 2, hy=CUBE_SIZE / 2, hz=CUBE_SIZE / 2)
 
     # Cube 6 (right side)
     body_cube6 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_b, q=cube_quat))
-    builder.add_joint_free(body_cube6)
     builder.add_shape_box(body=body_cube6, hx=CUBE_SIZE / 2, hy=CUBE_SIZE / 2, hz=CUBE_SIZE / 2)
 
     # Two cubes using convex hull representation (8 corner points)
@@ -386,12 +364,10 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
 
     # Convex Hull Cube 1 (left side)
     body_convex_cube1 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_a, q=convex_cube_quat))
-    builder.add_joint_free(body_convex_cube1)
     builder.add_shape_convex_hull(body=body_convex_cube1, mesh=cube_mesh, scale=(1.0, 1.0, 1.0))
 
     # Convex Hull Cube 2 (right side)
     body_convex_cube2 = builder.add_body(xform=wp.transform(p=ramp_center_surface + offset_b, q=convex_cube_quat))
-    builder.add_joint_free(body_convex_cube2)
     builder.add_shape_convex_hull(body=body_convex_cube2, mesh=cube_mesh, scale=(1.0, 1.0, 1.0))
 
     # Add ground plane
@@ -403,7 +379,6 @@ def test_shape_collisions_gjk_mpr_multicontact(test, device, verbose=False):
     # Create CollisionPipelineUnified with EXPLICIT broad phase mode
     collision_pipeline = newton.CollisionPipelineUnified.from_model(
         model,
-        rigid_contact_max_per_pair=10,
         broad_phase_mode=newton.BroadPhaseMode.EXPLICIT,
     )
 
@@ -507,16 +482,16 @@ def test_mesh_box_on_ground(test, device):
 
     # Add mesh box body, positioned so bottom face is at z=0 (center at z=box_half)
     body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, box_half), wp.quat_identity()))
-    builder.add_joint_free(body)
     builder.add_shape_mesh(body=body, mesh=box_mesh)
 
     # Finalize model
     model = builder.finalize(device=device)
 
     # Create collision pipeline (unified)
+    # Mesh boxes can generate many contacts, so we need a larger buffer
     collision_pipeline = newton.CollisionPipelineUnified.from_model(
         model,
-        rigid_contact_max_per_pair=20,
+        rigid_contact_max=500,
         broad_phase_mode=newton.BroadPhaseMode.EXPLICIT,
     )
 
@@ -593,7 +568,6 @@ def test_mujoco_warp_newton_contacts(test, device):
     # Add a single cube body
     cube_size = 0.5
     body = cube_builder.add_body(xform=wp.transform(wp.vec3(0, 0, cube_size), wp.quat_identity()))
-    cube_builder.add_joint_free(body)
     cube_builder.add_shape_box(body=body, hx=cube_size / 2, hy=cube_size / 2, hz=cube_size / 2)
 
     # Replicate the cube across 4 environments
@@ -610,7 +584,6 @@ def test_mujoco_warp_newton_contacts(test, device):
     # Create unified collision pipeline (critical for this test)
     collision_pipeline = newton.CollisionPipelineUnified.from_model(
         model,
-        rigid_contact_max_per_pair=10,
         broad_phase_mode=newton.BroadPhaseMode.EXPLICIT,
     )
 
@@ -705,7 +678,6 @@ def test_mujoco_convex_on_convex(test, device, solver_fn):
 
     # Dynamic convex cube, start slightly above ground
     top_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()))
-    builder.add_joint_free(top_body)
     builder.add_shape_convex_hull(
         body=top_body,
         xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
@@ -746,6 +718,73 @@ def test_mujoco_convex_on_convex(test, device, solver_fn):
     # Check that cube is not falling through or bouncing wildly
     final_vel_z = float(state_0.body_qd.numpy()[top_body, 2])
     test.assertLess(abs(final_vel_z), 0.5)
+
+
+def test_box_drop(test, device, solver_fn):
+    """Test that dropping boxes are properly constrained by contacts.
+    Verifies velocity never exceeds what's possible from the system's potential energy.
+    """
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+
+    box_size = 0.5
+    body_1 = builder.add_body(xform=wp.transform(p=wp.vec3(0, 0, box_size * 1.2), q=wp.quat_identity()))
+    builder.add_shape_box(body=body_1, hx=box_size, hy=box_size, hz=box_size)
+
+    body_2 = builder.add_body(
+        xform=wp.transform(p=wp.vec3(0, 0, box_size * 4.2), q=wp.quat_from_axis_angle(wp.vec3(1, 0, 0), 0.5))
+    )
+    builder.add_shape_box(body=body_2, hx=box_size, hy=box_size, hz=box_size)
+
+    model = builder.finalize(device=device)
+    solver = solver_fn(model)
+
+    state_0 = model.state()
+    state_1 = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+
+    # Max velocity: box 2 dropping to ground (z=4.2*box_size to z=box_size)
+    g = 9.81
+    max_drop = box_size * 3.2
+    v_max = np.sqrt(2 * g * max_drop)
+
+    substeps = 8
+    sim_dt = 1.0 / 60.0
+    max_frames = 60
+    max_observed_vel = 0.0
+
+    for _ in range(max_frames):
+        for _ in range(substeps):
+            state_0.clear_forces()
+            if not isinstance(solver, newton.solvers.SolverMuJoCo):
+                contacts = model.collide(state_0)
+            else:
+                contacts = None
+            solver.step(state_0, state_1, None, contacts, sim_dt / substeps)
+            state_0, state_1 = state_1, state_0
+
+            vel_z = np.abs(state_0.body_qd.numpy()[:, 2])
+            max_observed_vel = max(max_observed_vel, vel_z.max())
+
+    test.assertLess(
+        max_observed_vel,
+        v_max,
+        f"Box velocity {max_observed_vel:.3f} exceeded expected max {v_max:.3f} from free fall",
+    )
+
+    # Check boxes end up near origin and at rest
+    final_q = state_0.body_q.numpy()
+    final_qd = state_0.body_qd.numpy()
+
+    for i in range(model.body_count):
+        # Position: close to origin in x/y, above ground in z
+        test.assertLess(abs(final_q[i, 0]), 1.0, f"Body {i} drifted too far in x")
+        test.assertLess(abs(final_q[i, 1]), 1.0, f"Body {i} drifted too far in y")
+        test.assertGreater(final_q[i, 2], box_size * 0.5, f"Body {i} fell through ground")
+
+        # Velocity: approximately at rest
+        vel_magnitude = np.linalg.norm(final_qd[i, :3])
+        test.assertLess(vel_magnitude, 1.0, f"Body {i} not at rest (v={vel_magnitude:.3f})")
 
 
 devices = get_test_devices()
@@ -802,6 +841,23 @@ add_function_test(
     test_mujoco_warp_newton_contacts,
     devices=cuda_devices,
 )
+
+# Register box drop tests for MuJoCo and XPBD solvers
+for device in devices:
+    for solver_name, solver_fn in solvers.items():
+        if solver_name not in ("mujoco_cpu", "mujoco_warp", "xpbd"):
+            continue
+        if device.is_cpu and solver_name == "mujoco_warp":
+            continue
+        if device.is_cuda and solver_name == "mujoco_cpu":
+            continue
+        add_function_test(
+            TestRigidContact,
+            f"test_box_drop_{solver_name}",
+            test_box_drop,
+            devices=[device],
+            solver_fn=solver_fn,
+        )
 
 
 # Register MuJoCo convex<>convex tests for appropriate backends

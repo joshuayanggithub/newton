@@ -20,13 +20,13 @@ import time
 
 import numpy as np
 import warp as wp
-import warp.render.render_opengl
 
 import newton as nt
 from newton.selection import ArticulationView
 from newton.utils import create_sphere_mesh
 
 from ..core.types import override
+from ..utils.render import copy_rgb_frame_uint8
 from .camera import Camera
 from .gl.gui import UI
 from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL
@@ -140,6 +140,16 @@ class ViewerGL(ViewerBase):
 
         self.set_model(None)
 
+    def _invalidate_pbo(self):
+        """Invalidate PBO resources, forcing reallocation on next get_frame() call."""
+        if self._wp_pbo is not None:
+            self._wp_pbo = None  # Let Python garbage collect the RegisteredGLBuffer
+        if self._pbo is not None:
+            gl = RendererGL.gl
+            pbo_id = (gl.GLuint * 1)(self._pbo)
+            gl.glDeleteBuffers(1, pbo_id)
+            self._pbo = None
+
     def register_ui_callback(self, callback, position="side"):
         """
         Register a UI callback to be rendered during the UI phase.
@@ -185,14 +195,15 @@ class ViewerGL(ViewerBase):
         self._gizmo_log[name] = transform
 
     @override
-    def set_model(self, model):
+    def set_model(self, model, max_worlds: int | None = None):
         """
         Set the Newton model to visualize.
 
         Args:
             model: The Newton model instance.
+            max_worlds: Maximum number of worlds to render (None = all).
         """
-        super().set_model(model)
+        super().set_model(model, max_worlds=max_worlds)
 
         self.picking = Picking(model, pick_stiffness=10000.0, pick_damping=1000.0, world_offsets=self.world_offsets)
         self.wind = Wind(model)
@@ -284,11 +295,22 @@ class ViewerGL(ViewerBase):
         if not isinstance(self.objects[mesh], MeshGL):
             raise RuntimeError(f"Path {mesh} is not a Mesh object")
 
-        needs_update = not hidden
-        if name not in self.objects:
-            self.objects[name] = MeshInstancerGL(len(xforms), self.objects[mesh])
-            needs_update = True
+        instancer = self.objects.get(name, None)
+        transform_count = len(xforms) if xforms is not None else 0
+        resized = False
 
+        if instancer is None:
+            capacity = max(transform_count, 1)
+            instancer = MeshInstancerGL(capacity, self.objects[mesh])
+            self.objects[name] = instancer
+            resized = True
+        elif transform_count > instancer.num_instances:
+            new_capacity = max(transform_count, instancer.num_instances * 2)
+            instancer = MeshInstancerGL(new_capacity, self.objects[mesh])
+            self.objects[name] = instancer
+            resized = True
+
+        needs_update = resized or not hidden
         if needs_update:
             self.objects[name].update_from_transforms(xforms, scales, colors, materials)
 
@@ -367,8 +389,15 @@ class ViewerGL(ViewerBase):
         if self._point_mesh is None:
             self._create_point_mesh()
 
+        num_points = len(points)
         if name not in self.objects:
-            self.objects[name] = MeshInstancerGL(len(points), self._point_mesh)
+            # Start with a reasonable default.
+            initial_capacity = max(num_points, 256)
+            self.objects[name] = MeshInstancerGL(initial_capacity, self._point_mesh)
+        elif num_points > self.objects[name].num_instances:
+            old = self.objects[name]
+            new_capacity = max(num_points, old.num_instances * 2)
+            self.objects[name] = MeshInstancerGL(new_capacity, self._point_mesh)
 
         self.objects[name].update_from_points(points, radii, colors)
         self.objects[name].hidden = hidden
@@ -409,7 +438,7 @@ class ViewerGL(ViewerBase):
         Args:
             state: The current simulation state.
         """
-        if not self.picking.is_picking():
+        if not self.picking_enabled or not self.picking.is_picking():
             # Clear the picking line if not picking
             self.log_lines("picking_line", None, None, None)
             return
@@ -477,7 +506,8 @@ class ViewerGL(ViewerBase):
         Args:
             state: The current simulation state.
         """
-        self.picking._apply_picking_force(state)
+        if self.picking_enabled:
+            self.picking._apply_picking_force(state)
 
         # Apply wind forces
         self.wind._apply_wind_force(state)
@@ -590,7 +620,7 @@ class ViewerGL(ViewerBase):
 
         # Launch the RGB kernel.
         wp.launch(
-            warp.render.render_opengl.copy_rgb_frame_uint8,
+            copy_rgb_frame_uint8,
             dim=(w, h),
             inputs=[buf, w, h],
             outputs=[target_image],
@@ -739,7 +769,7 @@ class ViewerGL(ViewerBase):
         import pyglet  # noqa: PLC0415
 
         # Handle right-click for picking
-        if button == pyglet.window.mouse.RIGHT:
+        if button == pyglet.window.mouse.RIGHT and self.picking_enabled:
             ray_start, ray_dir = self.camera.get_world_ray(x, y)
             if self._last_state is not None:
                 self.picking.pick(self._last_state, ray_start, ray_dir)
@@ -780,7 +810,7 @@ class ViewerGL(ViewerBase):
             self.camera.yaw -= dx
             self.camera.pitch += dy
 
-        if buttons & pyglet.window.mouse.RIGHT:
+        if buttons & pyglet.window.mouse.RIGHT and self.picking_enabled:
             ray_start, ray_dir = self.camera.get_world_ray(x, y)
 
             if self.picking.is_picking():
@@ -946,6 +976,7 @@ class ViewerGL(ViewerBase):
         """
         fb_w, fb_h = self.renderer.window.get_framebuffer_size()
         self.camera.update_screen_size(fb_w, fb_h)
+        self._invalidate_pbo()
 
         if self.ui:
             self.ui.resize(width, height)
